@@ -19,13 +19,14 @@ import { loadDays, loadSnapshot } from '../cost/collect';
 import { buildCostReport } from '../cost/report';
 import { runDigest } from '../handlers/digest';
 import { telegramChatId } from '../lib/secrets';
-import { cairoDayKey, DAY_MS, iso, relativeAge } from '../lib/time';
+import { cairoClock, cairoDayKey, DAY_MS, iso, relativeAge } from '../lib/time';
 import { queueFriendCatchUp } from '../notifications/catch-up';
 import { escapeHtml, formatJobList } from '../notifications/formatting';
 import { sqsClient } from '../notifications/queue';
-import { resetBreaker } from '../scraping/circuit-breaker';
+import { isBlocked, resetBreaker } from '../scraping/circuit-breaker';
 import { boardApiHost } from '../sources/ats/common';
 import type { InlineKeyboard } from './bot';
+import { LINKEDIN_HOSTS } from '../sources/linkedin/search-url';
 import { linkedinSearchesReply } from './linkedin';
 import { alertKeyboard, DISMISS_REASONS, listKeyboard, reasonKeyboard, statusKeyboard, type ParsedCallback } from './keyboards';
 
@@ -112,13 +113,18 @@ async function queueDepth(envName: string): Promise<number | undefined> {
 async function status(): Promise<Reply> {
   const now = Date.now();
   const ids = Object.keys(sources) as SourceId[];
-  const [states, settings, pending, dlq, streamDlq] = await Promise.all([
+  const [states, settings, pending, dlq, streamDlq, linkedinGate] = await Promise.all([
     getSourceStates(ids),
     getSettings(),
     pendingSummary(),
     queueDepth('NOTIFICATION_DLQ_URL'),
     queueDepth('STREAM_FAILURE_QUEUE_URL'),
+    // Optional extra: a failed read only hides the LinkedIn host hint, never the whole status.
+    new DynamoDomainGateStore().get(LINKEDIN_HOSTS[0]).catch(() => undefined),
   ]);
+  // LinkedIn cycles skipped during a rate-limit cooldown are not stored as the last run,
+  // so the cooldown is read from the linkedin.com host breaker itself.
+  const linkedinHost = linkedinGate && isBlocked(linkedinGate.breaker, now) ? linkedinGate.breaker : undefined;
   const lines = ['<b>Status</b>', ''];
   for (const state of states) {
     const p = sources[state.sourceId as SourceId];
@@ -128,12 +134,24 @@ async function status(): Promise<Reply> {
     }
     const lastSuccess = state.lastSuccessAt ? relativeAge(state.lastSuccessAt, now) : 'never';
     const stale = p.staleAfterMinutes !== undefined && (state.lastSuccessAt === undefined || now - state.lastSuccessAt > p.staleAfterMinutes * 60_000);
-    const icon = state.breaker.status === 'CLOSED' ? (stale ? '🟡' : '🟢') : state.breaker.status === 'MANUAL_REVIEW' || state.breaker.status === 'UNAVAILABLE' ? '🔴' : '🟠';
+    const host = p.id === 'linkedin-search' ? linkedinHost : undefined;
+    // A cooldown after 429s ends by itself; a manual-review pause needs /resume.
+    const hostPaused = host !== undefined && host.status !== 'COOLDOWN';
+    const icon =
+      state.breaker.status === 'MANUAL_REVIEW' || state.breaker.status === 'UNAVAILABLE' || hostPaused ? '🔴'
+      : state.breaker.status !== 'CLOSED' || host ? '🟠'
+      : stale ? '🟡'
+      : '🟢';
     const run = state.lastRun;
     const runInfo = run ? ` · last run ${escapeHtml(run.status)} ${relativeAge(Date.parse(run.startedAt), now)} (found ${run.found}, kept ${run.kept}, alerts ${run.alerts})` : '';
     const runDetail = run && run.status !== 'SUCCESS' && run.detail ? ` — ${escapeHtml(run.detail.slice(0, 160))}` : '';
     const breaker = state.breaker.status !== 'CLOSED' ? ` · ${escapeHtml(state.breaker.status)}${state.breaker.pausedReason ? `: ${escapeHtml(state.breaker.pausedReason)}` : ''}` : '';
-    lines.push(`${icon} <b>${escapeHtml(p.name)}</b> — last success ${lastSuccess}${runInfo}${runDetail}${breaker}${stale ? ' · stale' : ''}`);
+    const cooling = !host
+      ? ''
+      : hostPaused
+        ? ` · ⛔ linkedin.com ${escapeHtml(host.status)}${host.pausedReason ? `: ${escapeHtml(host.pausedReason)}` : ''} (/resume linkedin-search after checking)`
+        : ` · ⏳ linkedin.com rate limit: cooling down${host.cooldownUntil !== undefined ? ` until ${cairoClock(host.cooldownUntil)} Cairo` : ''}`;
+    lines.push(`${icon} <b>${escapeHtml(p.name)}</b> — last success ${lastSuccess}${runInfo}${runDetail}${breaker}${cooling}${stale ? ' · stale' : ''}`);
   }
   lines.push('', `Active boards: ${settings.activeBoards}/${limits.boards.maxActiveBoards}`);
   // The counter belongs to `settings.day` (Cairo); it only resets at the next instant alert.

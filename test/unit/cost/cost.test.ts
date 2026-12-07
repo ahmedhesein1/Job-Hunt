@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { limits } from '../../../config/limits';
-import { linkedinSearches } from '../../../config/linkedin-searches';
+import { linkedinSearches, scrapedSearches } from '../../../config/linkedin-searches';
 import { freeTier, pricing } from '../../../config/pricing';
 import { collectDay, dayStartMs, parseAppUsage, previousDays, type MetricQuery, type UsageSources } from '../../../src/cost/collect';
 import { budgetLevel, estimateMonthlyCost, gbSeconds, monthlyFromDays, projectScenarios, sqsRequests, type MonthlyUsage } from '../../../src/cost/estimate';
@@ -45,10 +45,11 @@ function day(d: string, scale = 1): DailyUsage {
 describe('workload for the 3-minute LinkedIn cycle (§5)', () => {
   it('distinguishes cycles, orchestrator invocations and search executions', () => {
     const cyclesPerDay = (24 * 60) / limits.linkedinSearch.cycleMinutes;
-    expect(linkedinSearches).toHaveLength(37);
+    // 41 saved searches are /linkedin buttons; only the 6 marked `scrape` run in the cycle.
+    expect(linkedinSearches).toHaveLength(41);
+    expect(scrapedSearches).toHaveLength(6);
     expect(cyclesPerDay).toBe(480);
     expect(cyclesPerDay * 30).toBe(14_400); // scheduler invocations = orchestrator invocations
-    expect(cyclesPerDay * 30 * linkedinSearches.length).toBe(532_800); // individual search executions
   });
 
   it('fits a 14,400-invocation orchestrator inside the Lambda request allowance', () => {

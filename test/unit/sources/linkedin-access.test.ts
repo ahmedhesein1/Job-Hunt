@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { limits } from '../../../config/limits';
-import { linkedinSearches, type LinkedInSearch } from '../../../config/linkedin-searches';
+import { linkedinSearches, scrapedSearches, type LinkedInSearch } from '../../../config/linkedin-searches';
 import { initialBreaker, type BreakerState } from '../../../src/scraping/circuit-breaker';
 import type { ExternalJob } from '../../../src/sources/contract';
 import { ProviderError, type LinkedInSearchProvider } from '../../../src/sources/linkedin/provider';
@@ -48,7 +48,7 @@ function makeSeen(known: string[] = []) {
   };
 }
 
-const firstDue = dueSearches(linkedinSearches, {}, NOW);
+const firstDue = dueSearches(scrapedSearches, {}, NOW);
 const deps = (provider: LinkedInSearchProvider | undefined, seen = makeSeen(), hostBreaker: () => Promise<BreakerState | undefined> = async () => undefined) => ({
   provider: () => provider,
   nowMs: () => NOW,
@@ -57,47 +57,56 @@ const deps = (provider: LinkedInSearchProvider | undefined, seen = makeSeen(), h
 });
 
 describe('due searches by date-posted window (#3)', () => {
-  const egypt = linkedinSearches.filter(isEgyptSearch);
+  const egypt = scrapedSearches.filter(isEgyptSearch);
   const hour = egypt.find((s) => s.datePosted === 'past-hour')!;
   const day = egypt.find((s) => s.datePosted === 'past-24h')!;
   const week = egypt.find((s) => s.datePosted === 'past-week')!;
-  const remoteDay = linkedinSearches.find((s) => !isEgyptSearch(s) && s.datePosted === 'past-24h')!;
+  const remoteDay = scrapedSearches.find((s) => !isEgyptSearch(s) && s.datePosted === 'past-24h')!;
 
-  it('runs Egypt past-hour searches every 10 min, 24 h every 20 min and week every 6 h', () => {
+  it('runs the Egypt past-hour search every 10 min, its 24 h sweep every 2 h and the week sweep every 12 h', () => {
     expect(searchIntervalMs(hour)).toBe(10 * MIN);
-    expect(searchIntervalMs(day)).toBe(20 * MIN);
-    expect(searchIntervalMs(week)).toBe(360 * MIN);
-    const ran = { [hour.id]: NOW - 10 * MIN, [day.id]: NOW - 15 * MIN, [week.id]: NOW - 359.5 * MIN };
-    // 24 h ran 15 min ago (not due); week is within the 1-minute slack of its 6 hours.
+    expect(searchIntervalMs(day)).toBe(120 * MIN);
+    expect(searchIntervalMs(week)).toBe(720 * MIN);
+    const ran = { [hour.id]: NOW - 10 * MIN, [day.id]: NOW - 100 * MIN, [week.id]: NOW - 719.5 * MIN };
+    // 24 h ran 100 min ago (not due); week is within the 1-minute slack of its 12 hours.
     expect(dueSearches([hour, day, week], ran, NOW).map((s) => s.id)).toEqual([hour.id, week.id]);
   });
 
   it('starts at most maxSearchesPerCycle: never-run first (shortest interval first), then the most overdue', () => {
-    expect(firstDue).toHaveLength(limits.linkedinSearch.maxSearchesPerCycle);
+    expect(firstDue).toHaveLength(limits.linkedinSearch.pacing.direct.maxSearchesPerCycle);
     expect(firstDue.map((s) => s.datePosted)).toEqual(['past-hour', 'past-24h']);
     // Never-run searches compare by interval (their overdue ratios are both infinite).
     expect(dueSearches([week, day, hour], {}, NOW).map((s) => s.id)).toEqual([hour.id, day.id]);
-    const ran = { [hour.id]: NOW - 1 * MIN, [week.id]: NOW - 1080 * MIN, [day.id]: NOW - 40 * MIN };
+    const ran = { [hour.id]: NOW - 1 * MIN, [week.id]: NOW - 2160 * MIN, [day.id]: NOW - 160 * MIN };
     // Week is 3 intervals overdue, 24 h 1.33; past-hour ran a minute ago.
     expect(dueSearches([day, week, hour], ran, NOW).map((s) => s.id)).toEqual([week.id, day.id]);
   });
 
-  it('runs other searches less often: past hour every 30 min, 24 h hourly, week every 12 h', () => {
-    const other = linkedinSearches.filter((s) => !isEgyptSearch(s));
-    expect(searchIntervalMs(other.find((s) => s.datePosted === 'past-hour')!)).toBe(30 * MIN);
-    expect(searchIntervalMs(remoteDay)).toBe(60 * MIN);
+  it('runs the remote searches: past hour every 15 min, 24 h sweep every 3 h, week sweep every 12 h', () => {
+    const other = scrapedSearches.filter((s) => !isEgyptSearch(s));
+    expect(searchIntervalMs(other.find((s) => s.datePosted === 'past-hour')!)).toBe(15 * MIN);
+    expect(searchIntervalMs(remoteDay)).toBe(180 * MIN);
     expect(searchIntervalMs(other.find((s) => s.datePosted === 'past-week')!)).toBe(720 * MIN);
   });
 
   it('runs Egypt searches before the others, however overdue those are', () => {
     expect(firstDue.every(isEgyptSearch)).toBe(true);
-    const ran = { [remoteDay.id]: NOW - 300 * MIN, [day.id]: NOW - 30 * MIN };
+    const ran = { [remoteDay.id]: NOW - 900 * MIN, [day.id]: NOW - 120 * MIN };
     expect(dueSearches([remoteDay, day], ran, NOW).map((s) => s.id)).toEqual([day.id, remoteDay.id]);
   });
 
-  it('needs fewer search runs an hour than the cycles can start', () => {
-    const perHour = linkedinSearches.reduce((sum, s) => sum + 60 / (searchIntervalMs(s) / MIN), 0);
-    expect(perHour).toBeLessThan(limits.linkedinSearch.maxSearchesPerCycle * (60 / limits.linkedinSearch.cycleMinutes));
+  it.each(['direct', 'proxied'] as const)('%s pacing needs fewer search runs an hour than the cycles can start', (name) => {
+    const pacing = limits.linkedinSearch.pacing[name];
+    const perHour = scrapedSearches.reduce((sum, s) => sum + 60 / (searchIntervalMs(s, pacing) / MIN), 0);
+    expect(perHour).toBeLessThan(pacing.maxSearchesPerCycle * (60 / limits.linkedinSearch.cycleMinutes));
+  });
+
+  it('through the proxy: every Egypt search every 15 minutes, every other search hourly', () => {
+    const proxied = limits.linkedinSearch.pacing.proxied;
+    for (const s of scrapedSearches) expect(searchIntervalMs(s, proxied)).toBe((isEgyptSearch(s) ? 15 : 60) * MIN);
+    const egypt = scrapedSearches.filter(isEgyptSearch).length;
+    const runsPerHour = scrapedSearches.reduce((sum, s) => sum + 60 / (searchIntervalMs(s, proxied) / MIN), 0);
+    expect(runsPerHour).toBe(egypt * 4 + (scrapedSearches.length - egypt));
   });
 });
 
@@ -213,13 +222,13 @@ describe('LinkedIn orchestrator cycle', () => {
   });
 
   it('runs only due searches, using the stored last-run times', async () => {
-    const ranRecently = Object.fromEntries(linkedinSearches.map((s) => [s.id, NOW - 9.5 * MIN]));
+    const ranRecently = Object.fromEntries(scrapedSearches.map((s) => [s.id, NOW - 9.5 * MIN]));
     mocks.getSourceState.mockResolvedValue(state({ cursor: ranRecently }));
     const searched: LinkedInSearch[] = [];
     const run = await runCycle(deps({ id: 'test', concurrency: 1, search: async (s) => (searched.push(s), []) }));
     // Ran 9.5 minutes ago: only Egypt past-hour searches (10-minute interval, 1-minute slack) are due.
-    const expected = linkedinSearches.filter((s) => isEgyptSearch(s) && s.datePosted === 'past-hour');
-    expect(searched.map((s) => s.id)).toEqual(expected.slice(0, limits.linkedinSearch.maxSearchesPerCycle).map((s) => s.id));
+    const expected = scrapedSearches.filter((s) => isEgyptSearch(s) && s.datePosted === 'past-hour');
+    expect(searched.map((s) => s.id)).toEqual(expected.slice(0, limits.linkedinSearch.pacing.direct.maxSearchesPerCycle).map((s) => s.id));
     expect(run?.status).toBe('SUCCESS');
   });
 
@@ -234,6 +243,21 @@ describe('LinkedIn orchestrator cycle', () => {
     expect(mocks.recordRun).toHaveBeenCalledOnce();
   });
 
+  it("runs on the provider's pacing: through a proxy, Egypt searches become due every 15 minutes", async () => {
+    const ranRecently = Object.fromEntries(scrapedSearches.map((s) => [s.id, NOW - 14.5 * MIN]));
+    mocks.getSourceState.mockResolvedValue(state({ cursor: ranRecently }));
+    const searched: LinkedInSearch[] = [];
+    const proxied = limits.linkedinSearch.pacing.proxied;
+    await runCycle(deps({ id: 'test', concurrency: 1, pacing: proxied, search: async (s) => (searched.push(s), []) }));
+    // 14.5 minutes is within the 1-minute slack of 15: Egypt searches are due, the rest (hourly) are not.
+    expect(searched.length).toBe(Math.min(scrapedSearches.filter(isEgyptSearch).length, proxied.maxSearchesPerCycle));
+    expect(searched.every(isEgyptSearch)).toBe(true);
+    // The same history with the direct pacing: only the past-hour searches (10 and 15 min) are due, Egypt first.
+    searched.length = 0;
+    await runCycle(deps({ id: 'test', concurrency: 1, search: async (s) => (searched.push(s), []) }));
+    expect(searched.map((s) => s.id)).toEqual(['scan-egypt-1h', 'scan-remote-1h']);
+  });
+
   it('runs once the cooldown has passed', async () => {
     const cooled: BreakerState = { ...initialBreaker(), status: 'COOLDOWN', consecutive429: 1, cooldownUntil: NOW - 1 };
     const search = vi.fn(async () => []);
@@ -242,9 +266,36 @@ describe('LinkedIn orchestrator cycle', () => {
     expect(run?.status).toBe('SUCCESS');
   });
 
+  it('a provider that cannot be built (e.g. a malformed proxy setting) is a recorded FAILED run', async () => {
+    const run = await runCycle({
+      ...deps(undefined),
+      provider: async () => {
+        throw new Error('LinkedIn proxy URL must be http:// or https:// (got socks5:)');
+      },
+    });
+    expect(run).toMatchObject({ status: 'FAILED', detail: 'LinkedIn provider unavailable: LinkedIn proxy URL must be http:// or https:// (got socks5:)' });
+    expect(mocks.recordRun).toHaveBeenCalledOnce();
+    expect(mocks.releaseLock).toHaveBeenCalledOnce();
+  });
+
   it('does not overlap cycles', async () => {
     mocks.acquireLock.mockResolvedValue(false);
     expect(await runCycle(deps(undefined))).toBeUndefined();
     expect(mocks.saveSourceState).not.toHaveBeenCalled();
+  });
+});
+
+describe('scraped searches (free, no proxy)', () => {
+  it('scrapes 6 broad searches; every other saved search stays a /linkedin button', () => {
+    expect(scrapedSearches.map((s) => s.id).sort()).toEqual(
+      ['arabic-backend-egypt-week', 'emea-node-remote-week', 'scan-egypt-1h', 'scan-egypt-24h', 'scan-remote-1h', 'scan-remote-24h'].sort(),
+    );
+    expect(linkedinSearches.length).toBeGreaterThan(scrapedSearches.length);
+  });
+
+  it('needs about 11 search runs an hour without a proxy', () => {
+    const perHour = scrapedSearches.reduce((sum, s) => sum + 60 / (searchIntervalMs(s) / MIN), 0);
+    expect(perHour).toBeGreaterThan(10);
+    expect(perHour).toBeLessThan(12);
   });
 });

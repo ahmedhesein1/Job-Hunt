@@ -1,6 +1,6 @@
 import { limits } from '../../config/limits';
 import { sleep } from '../lib/time';
-import { applyOutcome, initialBreaker, type BreakerState, type BreakerTransition } from './circuit-breaker';
+import { applyOutcome, initialBreaker, type BreakerState, type BreakerTransition, type RateLimitPolicy } from './circuit-breaker';
 import { isHostLevel, type Outcome } from './retry-policy';
 
 /**
@@ -36,13 +36,23 @@ export class GateClosedError extends Error {
 }
 
 export interface DomainGateOptions {
+  /** Minimum gap after each request to a host (also the floor robots.txt Crawl-delay raises). */
   minGapMs?: (hostname: string) => number;
+  /** Random extra gap added on release (irregular spacing); never part of the minimum. */
+  gapJitterMs?: (hostname: string) => number;
+  /** Longest wait for our own spacing before deferring (default domainGate.maxInlineWaitMs). */
+  maxInlineWaitMs?: number;
+  /** 429 cooldowns for hosts that throttle routinely; others use limits.breaker. */
+  rateLimitPolicy?: (hostname: string) => RateLimitPolicy | undefined;
   clock?: () => number;
   sleeper?: (ms: number) => Promise<void>;
 }
 
 export class DomainGate {
   private readonly minGap: (hostname: string) => number;
+  private readonly maxInlineWaitMs: number;
+  private readonly rateLimitPolicy: (hostname: string) => RateLimitPolicy | undefined;
+  private readonly gapJitter: (hostname: string) => number;
   private readonly now: () => number;
   private readonly sleeper: (ms: number) => Promise<void>;
   readonly transitions: Array<{ hostname: string } & BreakerTransition> = [];
@@ -53,6 +63,9 @@ export class DomainGate {
     options: DomainGateOptions = {},
   ) {
     this.minGap = options.minGapMs ?? (() => limits.domainGate.defaultMinGapMs);
+    this.maxInlineWaitMs = options.maxInlineWaitMs ?? limits.domainGate.maxInlineWaitMs;
+    this.rateLimitPolicy = options.rateLimitPolicy ?? (() => undefined);
+    this.gapJitter = options.gapJitterMs ?? (() => 0);
     this.now = options.clock ?? Date.now;
     this.sleeper = options.sleeper ?? sleep;
   }
@@ -91,7 +104,7 @@ export class DomainGate {
       if (result.ok) return result.record;
       const closed = this.closedReason(result.record ? { ...result.record, hostname } : undefined, nowMs);
       const wait = closed.retryAt !== undefined ? closed.retryAt - nowMs : Number.POSITIVE_INFINITY;
-      if (closed.reason !== 'spacing' || wait > limits.domainGate.maxInlineWaitMs) throw closed;
+      if (closed.reason !== 'spacing' || wait > this.maxInlineWaitMs) throw closed;
       await this.sleeper(Math.max(0, wait) + 25);
     }
     throw new GateClosedError(hostname, 'spacing', undefined);
@@ -103,11 +116,11 @@ export class DomainGate {
     let breaker = record.breaker;
     let transition: BreakerTransition | undefined;
     if (outcome && isHostLevel(outcome)) {
-      const applied = applyOutcome(breaker, outcome, nowMs);
+      const applied = applyOutcome(breaker, outcome, nowMs, Math.random, this.rateLimitPolicy(record.hostname));
       breaker = applied.state;
       transition = applied.transition;
     }
-    await this.store.release(record.hostname, this.owner, { nextAllowedAt: nowMs + this.minGapFor(record.hostname), breaker });
+    await this.store.release(record.hostname, this.owner, { nextAllowedAt: nowMs + this.minGapFor(record.hostname) + Math.max(0, this.gapJitter(record.hostname)), breaker });
     if (transition) this.transitions.push({ hostname: record.hostname, ...transition });
     return transition;
   }

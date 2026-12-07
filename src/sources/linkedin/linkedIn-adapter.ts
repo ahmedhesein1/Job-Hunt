@@ -147,18 +147,22 @@ export interface WebSearchOptions {
   /** Jobs already processed in an earlier cycle; without it, each search reads one page. */
   seen?: Pick<SeenStore, 'unseen' | 'markSeen'> | undefined;
   clock?: () => number;
-  /** Results-page requests for the whole cycle (default `searchPagesPerCycle`). */
+  /** Results-page requests for the whole cycle (default: direct pacing's `searchPagesPerCycle`). */
   pageBudget?: number;
-  /** Searches the cycle may start, each kept one page of the budget (default `maxSearchesPerCycle`). */
+  /** Searches the cycle may start, each kept one page of the budget (default: direct `maxSearchesPerCycle`). */
   searchesPerCycle?: number;
+  /** Job pages fetched per cycle (default: direct pacing's `detailFetchesPerCycle`). */
+  detailFetches?: number;
 }
 
 /** The search-cycle provider backed by the LinkedIn guest results endpoint. */
 export function linkedInWebSearchProvider(fetcher: Fetcher, options: WebSearchOptions = {}): LinkedInSearchProvider {
   const clock = options.clock ?? Date.now;
   const seen = options.seen;
-  const pageBudget = options.pageBudget ?? limits.linkedinSearch.searchPagesPerCycle;
-  const searchesPerCycle = options.searchesPerCycle ?? limits.linkedinSearch.maxSearchesPerCycle;
+  const direct = limits.linkedinSearch.pacing.direct;
+  const pageBudget = options.pageBudget ?? direct.searchPagesPerCycle;
+  const searchesPerCycle = options.searchesPerCycle ?? direct.maxSearchesPerCycle;
+  const detailFetches = options.detailFetches ?? direct.detailFetchesPerCycle;
   let pagesRequested = 0;
   let searchesStarted = 0;
   let cardsSeen = 0;
@@ -232,7 +236,7 @@ export function linkedInWebSearchProvider(fetcher: Fetcher, options: WebSearchOp
     searched: () => cardsSeen,
     malformed: () => malformed,
     async enrich(newJobs, signal) {
-      return enrichWithJobDetails(fetcher, newJobs, signal);
+      return enrichWithJobDetails(fetcher, newJobs, signal, detailFetches);
     },
   };
 }
@@ -254,17 +258,22 @@ export function detailOrder(jobs: readonly ExternalJob[]): ExternalJob[] {
 
 /**
  * Adds each job's description, seniority, employment type and workplace from its LinkedIn
- * job page, in `detailOrder`, at most `detailFetchesPerCycle` and only until `signal` aborts. A job
+ * job page, in `detailOrder`, at most `maxFetches` (the pacing's detailFetchesPerCycle) and only until `signal` aborts. A job
  * whose page fails or holds no description keeps its card data. A rate limit, block or
  * unreadable response stops further detail requests this cycle.
  */
-export async function enrichWithJobDetails(fetcher: Fetcher, jobs: ExternalJob[], signal: AbortSignal): Promise<EnrichResult> {
+export async function enrichWithJobDetails(
+  fetcher: Fetcher,
+  jobs: ExternalJob[],
+  signal: AbortSignal,
+  maxFetches: number = limits.linkedinSearch.pacing.direct.detailFetchesPerCycle,
+): Promise<EnrichResult> {
   const order = detailOrder(jobs);
   const details = new Map<string, ExternalJob>();
   let fetched = 0;
   let failed = 0;
   let stoppedBy: string | undefined;
-  for (const job of order.slice(0, limits.linkedinSearch.detailFetchesPerCycle)) {
+  for (const job of order.slice(0, maxFetches)) {
     if (signal.aborted) break;
     try {
       const result = await fetcher.fetch(

@@ -99,6 +99,47 @@ describe('retry policy (§5.5)', () => {
 
 describe('circuit breaker (§5.6)', () => {
   const now = 1_000_000;
+  it("a host's own rate-limit policy: short first cooldown, doubling, capped; others keep the default", () => {
+    const policy = { baseCooldownMs: 4 * 60_000, maxCooldownMs: 60 * 60_000 };
+    const limited = { type: 'RATE_LIMITED' as const, retryAfterMs: undefined };
+    let s = initialBreaker();
+    const waits: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      s = applyOutcome(s, limited, now, () => 0, policy).state;
+      waits.push(s.cooldownUntil! - now);
+    }
+    expect(waits.map((w) => w / 60_000)).toEqual([4, 8, 16, 32, 60, 60]);
+    // A success in between starts again from the short cooldown.
+    s = applyOutcome(s, { type: 'OK' }, now, () => 0, policy).state;
+    expect(applyOutcome(s, limited, now, () => 0, policy).state.cooldownUntil).toBe(now + 4 * 60_000);
+    expect(applyOutcome(initialBreaker(), limited, now, () => 0).state.cooldownUntil).toBe(now + 15 * 60_000);
+  });
+
+  it("honours a server's Retry-After beyond the host policy's own cap", () => {
+    const policy = { baseCooldownMs: 4 * 60_000, maxCooldownMs: 60 * 60_000 };
+    const s = applyOutcome(initialBreaker(), { type: 'RATE_LIMITED', retryAfterMs: 2 * 3_600_000 }, now, () => 0, policy).state;
+    expect(s.cooldownUntil).toBe(now + 2 * 3_600_000);
+  });
+
+  it('random gap jitter is added on release but never lowers the minimum a Crawl-delay raises', async () => {
+    const store = new InMemoryDomainGateStore();
+    const gate = new DomainGate(store, 'run', { clock: () => now, minGapMs: () => 2_000, gapJitterMs: () => 3_000 });
+    gate.raiseMinGap('www.linkedin.com', 4_000);
+    expect(gate.minGapFor('www.linkedin.com')).toBe(4_000);
+    await gate.release(await gate.acquire('www.linkedin.com'), { type: 'OK' });
+    expect((await store.get('www.linkedin.com'))!.nextAllowedAt).toBe(now + 4_000 + 3_000);
+  });
+
+  it('the domain gate applies the policy only to the hosts it names', async () => {
+    const store = new InMemoryDomainGateStore();
+    const gate = new DomainGate(store, 'run', { clock: () => now, minGapMs: () => 0, rateLimitPolicy: (h) => (h === 'www.linkedin.com' ? { baseCooldownMs: 240_000, maxCooldownMs: 3_600_000 } : undefined) });
+    for (const host of ['www.linkedin.com', 'api.example.com']) await gate.release(await gate.acquire(host), { type: 'RATE_LIMITED', retryAfterMs: undefined });
+    const cooldown = async (h: string) => (await store.get(h))!.breaker.cooldownUntil! - now;
+    expect(await cooldown('www.linkedin.com')).toBeGreaterThanOrEqual(240_000);
+    expect(await cooldown('www.linkedin.com')).toBeLessThan(270_000);
+    expect(await cooldown('api.example.com')).toBeGreaterThanOrEqual(900_000);
+  });
+
   it('honours Retry-After on 429 and alerts once after repeated rate limits', () => {
     let s = initialBreaker();
     const r1 = applyOutcome(s, { type: 'RATE_LIMITED', retryAfterMs: 60_000 }, now, () => 0);
@@ -157,6 +198,24 @@ describe('Fetcher + domain gate (§5.4–5.5)', () => {
     return { store, sleeps, fetcher, clock };
   }
   const req = { url: 'https://api.example.com/jobs', allowedHosts: HOSTS, expect: 'json' as const };
+
+  it('waits out a randomized gap inline when allowed, and defers when it exceeds the inline limit', async () => {
+    const clock = { t: 1_000_000 };
+    const sleeps: number[] = [];
+    const sleeper = async (ms: number) => {
+      sleeps.push(ms);
+      clock.t += ms;
+    };
+    const ok = async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    const patient = new Fetcher(new DomainGate(new InMemoryDomainGateStore(), 'run-1', { clock: () => clock.t, sleeper, minGapMs: () => 5_000, maxInlineWaitMs: 6_000 }), client(ok), sleeper, () => clock.t);
+    await patient.fetch(req, async () => 1);
+    await patient.fetch(req, async () => 1);
+    expect(sleeps.some((ms) => ms >= 5_000)).toBe(true);
+
+    const hasty = new Fetcher(new DomainGate(new InMemoryDomainGateStore(), 'run-2', { clock: () => clock.t, sleeper, minGapMs: () => 5_000 }), client(ok), sleeper, () => clock.t);
+    await hasty.fetch(req, async () => 1);
+    await expect(hasty.fetch(req, async () => 1)).rejects.toMatchObject({ reason: 'spacing' });
+  });
 
   it('treats 304 as success without reading a body', async () => {
     const { fetcher } = setup(async () => new Response(null, { status: 304 }));

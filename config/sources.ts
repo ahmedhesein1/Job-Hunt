@@ -272,7 +272,10 @@ export const sources: Record<SourceId, SourcePolicy> = {
     // personal, non-commercial use and forbids redistribution. This is a single-user
     // personal tool and nothing is republished, so the feed is used as offered.
     // The feed is ~15 MB with Cache-Control max-age=14400 (4 h): never poll faster.
-    enabled: true,
+    // Off since 2026-11-19: the feed stopped updating on 2026-11-03 (lastBuildDate and
+    // newest item); Wuzzuf jobs come from its category pages under careerPages.
+    enabled: false,
+    disabledReason: "Wuzzuf's RSS feed has not updated since 2026-11-03; its jobs come from the Wuzzuf category pages (Career pages).",
     // Schedule: rate(4 hours) with a 5-minute flexible window.
     minIntervalMinutes: 4 * HOUR - 10,
     allowedHosts: ["wuzzuf.net"],
@@ -368,7 +371,7 @@ export const sources: Record<SourceId, SourcePolicy> = {
     method: "web-scrape",
     // Owner requirement 2026-11-13: the saved searches are scraped from LinkedIn's
     // logged-out results endpoint; each search runs as often as its date window needs
-    // (limits.linkedinSearch.searchIntervalMinutes; src/handlers/linkedin-orchestrator.ts).
+    // (limits.linkedinSearch.pacing; src/handlers/linkedin-orchestrator.ts).
     enabled: true,
     minIntervalMinutes: 0,
     allowedHosts: ["www.linkedin.com", "linkedin.com"],

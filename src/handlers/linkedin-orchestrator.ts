@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { limits } from '../../config/limits';
-import { LINKEDIN_GEO, linkedinSearches, type LinkedInSearch } from '../../config/linkedin-searches';
+import { limits, type LinkedInPacing } from '../../config/limits';
+import { LINKEDIN_GEO, linkedinSearches, scrapedSearches, type LinkedInSearch } from '../../config/linkedin-searches';
 import { sources } from '../../config/sources';
 import { PROCESSING_FAILED, processJobs, windowStart, type PipelineStats } from '../core/pipeline';
 import { DynamoDomainGateStore } from '../data/domains';
@@ -8,7 +8,7 @@ import { dynamoSeenStore, type SeenStore } from '../data/seen';
 import { getSettings } from '../data/settings';
 import { acquireLock, getSourceState, recordRun, releaseLock, saveSourceState, type RunSummary } from '../data/sources';
 import { logger } from '../lib/logger';
-import { cairoParts } from '../lib/time';
+import { cairoClock } from '../lib/time';
 import { withUsage } from '../lib/usage';
 import { notifyBreakerTransition } from '../notifications/breaker-alert';
 import { applyOutcome, isBlocked, type BreakerState } from '../scraping/circuit-breaker';
@@ -32,8 +32,8 @@ export interface OrchestratorDeps {
 const defaultDeps: OrchestratorDeps = { provider: linkedinProvider, nowMs: Date.now, seen: dynamoSeenStore, hostBreaker: linkedinHostBreaker };
 
 /** How often a search runs, from its date-posted window. */
-export function searchIntervalMs(search: LinkedInSearch): number {
-  const intervals = limits.linkedinSearch.searchIntervalMinutes[isEgyptSearch(search) ? 'egypt' : 'other'];
+export function searchIntervalMs(search: LinkedInSearch, pacing: LinkedInPacing = limits.linkedinSearch.pacing.direct): number {
+  const intervals = pacing.searchIntervalMinutes[isEgyptSearch(search) ? 'egypt' : 'other'];
   return intervals[search.datePosted ?? 'any'] * 60_000;
 }
 
@@ -45,9 +45,14 @@ export function isEgyptSearch(search: LinkedInSearch): boolean {
 /**
  * The searches due this cycle (interval elapsed, less `dueSlackMs`): Egypt searches
  * first, then the most overdue (never-run ones first, then shorter intervals), at most
- * `maxSearchesPerCycle`. `lastRun` holds each search's last completed run (epoch ms) by ID.
+ * the pacing's `maxSearchesPerCycle`. `lastRun` holds each search's last completed run (epoch ms) by ID.
  */
-export function dueSearches(searches: readonly LinkedInSearch[], lastRun: Readonly<Record<string, string | number>>, nowMs: number): LinkedInSearch[] {
+export function dueSearches(
+  searches: readonly LinkedInSearch[],
+  lastRun: Readonly<Record<string, string | number>>,
+  nowMs: number,
+  pacing: LinkedInPacing = limits.linkedinSearch.pacing.direct,
+): LinkedInSearch[] {
   const elapsed = (s: LinkedInSearch) => {
     const last = Number(lastRun[s.id]);
     return Number.isFinite(last) && last > 0 ? nowMs - last : Number.POSITIVE_INFINITY;
@@ -56,20 +61,14 @@ export function dueSearches(searches: readonly LinkedInSearch[], lastRun: Readon
   const descending = (a: number, b: number) => (a === b ? 0 : a > b ? -1 : 1);
   return searches
     .map((search, index) => {
-      const interval = searchIntervalMs(search);
+      const interval = searchIntervalMs(search, pacing);
       const since = elapsed(search);
       return { search, index, interval, elapsed: since, overdue: since / interval, egypt: isEgyptSearch(search) };
     })
     .filter((s) => s.elapsed >= s.interval - limits.linkedinSearch.dueSlackMs)
     .sort((a, b) => Number(b.egypt) - Number(a.egypt) || descending(a.overdue, b.overdue) || a.interval - b.interval || a.index - b.index)
-    .slice(0, limits.linkedinSearch.maxSearchesPerCycle)
+    .slice(0, pacing.maxSearchesPerCycle)
     .map(({ search }) => search);
-}
-
-/** `HH:MM` Cairo time, for status lines. */
-function cairoClock(ms: number): string {
-  const p = cairoParts(ms);
-  return `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
 }
 
 /** linkedin.com's host breaker (shared with the fetcher's domain gate). */
@@ -157,14 +156,25 @@ export async function runCycle(deps: OrchestratorDeps = defaultDeps): Promise<Ru
       run = summaryOf('DEFERRED', `linkedin.com ${host.status === 'COOLDOWN' ? `rate limit (${host.consecutive429}× in a row): cooling down` : `${host.status}${host.pausedReason ? `: ${host.pausedReason}` : ''}`}${until}`);
       return run;
     }
+    // The provider decides the pace (direct, or harder through a proxy), so it comes first.
+    // A provider that cannot be built (e.g. an unreadable or malformed proxy setting) is
+    // recorded as a failed run, so /status shows why LinkedIn is not searching.
+    let provider: LinkedInSearchProvider | undefined;
+    try {
+      provider = await deps.provider(cycleId);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      logger.error('linkedin provider unavailable', { cycleId, error: err });
+      run = summaryOf('FAILED', `LinkedIn provider unavailable: ${reason.slice(0, 200)}`);
+      return run;
+    }
     const lastRun = state.cursor ?? {};
-    const due = dueSearches(linkedinSearches, lastRun, startedAt);
+    const due = dueSearches(scrapedSearches, lastRun, startedAt, provider?.pacing);
     if (due.length === 0) {
       run = summaryOf('SKIPPED', 'no search due');
       return run;
     }
 
-    const provider = await deps.provider(cycleId);
     const result = await runSearchCycle(due, provider, {
       concurrency: limits.linkedinSearch.concurrency,
       deadlineMs: startedAt + limits.linkedinSearch.deadlineMs,

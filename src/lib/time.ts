@@ -57,6 +57,12 @@ export function cairoParts(ms: number): ZonedParts {
   };
 }
 
+/** `HH:MM` in Cairo, for status lines. */
+export function cairoClock(ms: number): string {
+  const p = cairoParts(ms);
+  return `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+}
+
 /** Calendar day in Cairo, `YYYY-MM-DD`. Used for the instant-alert daily cap. */
 export function cairoDayKey(ms: number): string {
   const p = cairoParts(ms);

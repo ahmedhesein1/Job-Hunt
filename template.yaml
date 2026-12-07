@@ -18,6 +18,10 @@ Parameters:
     Type: String
     Default: /jobfinder/telegram/webhook-secret
     Description: SSM SecureString parameter holding the webhook secret_token.
+  LinkedInProxyParam:
+    Type: String
+    Default: /jobfinder/linkedin/proxy-url
+    Description: Optional SSM SecureString with the rotating proxy for linkedin.com requests (http://user:password@host:port). Absent or "none" = direct.
   GmailOAuthParam:
     Type: String
     Default: /jobfinder/gmail/oauth
@@ -449,8 +453,14 @@ Resources:
       Handler: linkedin-orchestrator.handler
       MemorySize: 512
       Timeout: 60
+      Environment:
+        Variables:
+          LINKEDIN_PROXY_PARAM: !Ref LinkedInProxyParam
       Policies:
         - Statement:
+            - Effect: Allow
+              Action: [ssm:GetParameter]
+              Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${LinkedInProxyParam}'
             - Effect: Allow
               Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:BatchGetItem, dynamodb:BatchWriteItem, dynamodb:ConditionCheckItem]
               Resource: !GetAtt JobsTable.Arn
@@ -458,11 +468,14 @@ Resources:
               Action: [dynamodb:Query]
               Resource: [!GetAtt JobsTable.Arn, !Sub '${JobsTable.Arn}/index/*']
       Events:
-        # Owner requirement: one schedule, one orchestrator, all saved searches every 3 min.
+        # One schedule, one orchestrator; each cycle runs the searches that are due. The
+        # flexible window starts each cycle at a random moment within 2 minutes of its tick,
+        # so requests to linkedin.com keep no fixed rhythm. The cycle lease prevents overlap.
         Cycle:
           Type: ScheduleV2
           Properties:
             ScheduleExpression: rate(3 minutes)
+            FlexibleTimeWindow: { Mode: FLEXIBLE, MaximumWindowInMinutes: 2 }
 
   DigestFunction:
     Type: AWS::Serverless::Function

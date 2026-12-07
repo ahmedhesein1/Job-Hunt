@@ -35,6 +35,12 @@ export interface LinkedInSearch {
   easyApplyOnly?: boolean;
   /** Most recent first instead of LinkedIn's relevance order. */
   sortByDate?: boolean;
+  /**
+   * Scraped by the 3-minute LinkedIn cycle. Searches without it are only `/linkedin`
+   * buttons for the owner's browser (owner decision 2026-11-19: a few broad searches keep
+   * LinkedIn traffic low enough to run free, without a proxy).
+   */
+  scrape?: boolean;
 }
 
 export const SEARCH_GROUPS: Record<SearchGroup, string> = {
@@ -96,7 +102,18 @@ function countrySearches(group: SearchGroup, countries: typeof GULF): LinkedInSe
 const egypt: Partial<LinkedInSearch> = { group: 'egypt', location: 'Egypt', geoId: LINKEDIN_GEO.egypt, sortByDate: true };
 const remote: Partial<LinkedInSearch> = { group: 'remote', location: 'Worldwide', geoId: LINKEDIN_GEO.worldwide, workplace: ['remote'], sortByDate: true };
 
+/** Remote searches: Node, or backend with TypeScript/Node (the remote clause is added in search-url.ts). */
+const REMOTE_BACKEND = `(${NODE} OR (${BACKEND} AND (TypeScript OR Node))) ${EXCLUDE}`;
+
 export const linkedinSearches: LinkedInSearch[] = [
+  // 🔎 Scraped by the bot: few broad searches. LinkedIn ignores the workplace, experience and
+  // sort filters (verified 2026-11-17), so narrower variants returned the same jobs; it does
+  // apply the date window, so a past-hour search usually fits on one results page.
+  { ...egypt, scrape: true, id: 'scan-egypt-1h', group: 'fresh', label: '⚡ Egypt · all backend · 1 h', keywords: ANY_BACKEND, datePosted: 'past-hour' },
+  { ...egypt, scrape: true, id: 'scan-egypt-24h', label: 'Egypt · all backend · 24 h', keywords: ANY_BACKEND, datePosted: 'past-24h' },
+  { ...remote, scrape: true, id: 'scan-remote-1h', group: 'fresh', label: '⚡ Remote · Node/TS backend · 1 h', keywords: REMOTE_BACKEND, datePosted: 'past-hour' },
+  { ...remote, scrape: true, id: 'scan-remote-24h', label: 'Remote · Node/TS backend · 24 h', keywords: REMOTE_BACKEND, datePosted: 'past-24h' },
+
   // ⚡ Past hour, newest first: open these several times a day to be among the first applicants.
   { ...egypt, id: 'fresh-egypt-node-backend', group: 'fresh', label: '⚡ Egypt · Node/Backend · 1 h', keywords: `(${NODE} OR ${BACKEND}) ${EXCLUDE}`, datePosted: 'past-hour' },
   { ...remote, id: 'fresh-remote-node', group: 'fresh', label: '⚡ Remote · Node.js · 1 h', keywords: `${NODE} ${EXCLUDE}`, datePosted: 'past-hour' },
@@ -106,7 +123,7 @@ export const linkedinSearches: LinkedInSearch[] = [
   { ...egypt, id: 'nestjs-egypt-24h', label: 'Egypt · Node.js / NestJS · 24 h', keywords: `${NODE} ${EXCLUDE}`, datePosted: 'past-24h' },
   { ...egypt, id: 'fullstack-node-egypt-24h', label: 'Egypt · Full stack Node · 24 h', keywords: `${FULL_STACK} AND ${NODE}`, datePosted: 'past-24h' },
   { ...egypt, id: 'software-engineer-egypt-24h', label: 'Egypt · Software Engineer · 24 h', keywords: `${GENERIC} AND (Node OR NestJS OR TypeScript OR Backend) ${EXCLUDE}`, datePosted: 'past-24h' },
-  { ...egypt, id: 'arabic-backend-egypt-week', label: 'مصر · مطور باك اند · أسبوع', keywords: '"مطور باك اند" OR "مبرمج Node" OR "مطور Node.js" OR "مطور خلفية"', datePosted: 'past-week' },
+  { ...egypt, scrape: true, id: 'arabic-backend-egypt-week', label: 'مصر · مطور باك اند · أسبوع', keywords: '"مطور باك اند" OR "مبرمج Node" OR "مطور Node.js" OR "مطور خلفية"', datePosted: 'past-week' },
   { ...egypt, id: 'remote-from-egypt-week', label: 'Egypt · Remote Node/Backend · week', keywords: `(${NODE} OR ${BACKEND}) ${EXCLUDE}`, datePosted: 'past-week', workplace: ['remote'] },
   { ...egypt, id: 'senior-backend-egypt-week', label: 'Egypt · Senior Backend · week', keywords: `(Senior OR Sr) AND (${NODE} OR ${BACKEND}) ${EXCLUDE}`, datePosted: 'past-week', experience: ['mid-senior'] },
   { ...egypt, id: 'junior-mid-backend-egypt-week', label: 'Egypt · Junior/Mid Backend · week', keywords: `(${NODE} OR ${BACKEND}) ${EXCLUDE}`, datePosted: 'past-week', experience: ['entry', 'associate'] },
@@ -131,6 +148,9 @@ export const linkedinSearches: LinkedInSearch[] = [
   { ...remote, id: 'backend-typescript-remote-24h', label: 'Remote · Backend TypeScript · 24 h', keywords: `${BACKEND} AND (TypeScript OR Node) ${EXCLUDE}`, datePosted: 'past-24h' },
   { ...remote, id: 'fullstack-node-remote-24h', label: 'Remote · Full stack Node · 24 h', keywords: `${FULL_STACK} AND ${NODE}`, datePosted: 'past-24h' },
   { ...remote, id: 'senior-backend-remote-week', label: 'Remote · Senior Backend · week', keywords: `(Senior OR Sr) AND (${NODE} OR ${BACKEND}) ${EXCLUDE}`, datePosted: 'past-week', experience: ['mid-senior'] },
-  { ...remote, id: 'emea-node-remote-week', label: 'Remote · EMEA/MENA Node · week', keywords: `${NODE} AND (EMEA OR MENA OR "Middle East" OR Africa OR Egypt) ${EXCLUDE}`, datePosted: 'past-week' },
+  { ...remote, scrape: true, id: 'emea-node-remote-week', label: 'Remote · EMEA/MENA Node · week', keywords: `${NODE} AND (EMEA OR MENA OR "Middle East" OR Africa OR Egypt) ${EXCLUDE}`, datePosted: 'past-week' },
   { ...remote, id: 'contract-node-remote-week', label: 'Remote · Node contract · week', keywords: `(${NODE} OR ${BACKEND}) ${EXCLUDE}`, datePosted: 'past-week', employmentTypes: ['contract'] },
 ];
+
+/** The searches the LinkedIn cycle scrapes (`scrape: true`); the rest are browser buttons. */
+export const scrapedSearches: LinkedInSearch[] = linkedinSearches.filter((s) => s.scrape);

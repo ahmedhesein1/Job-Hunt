@@ -99,31 +99,52 @@ export const limits = {
     jobEvent: 60,
   },
   linkedinSearch: {
-    /** One cycle every 3 minutes; each runs the searches that are due (searchIntervalMinutes). */
+    /** One cycle every 3 minutes; each runs the searches that are due (pacing.*.searchIntervalMinutes). */
     cycleMinutes: 3,
-    /**
-     * Run interval per search by its date-posted window; Egypt searches (on-site, hybrid and
-     * remote all qualify there) run more often than the rest (owner decision 2026-11-17).
-     * Egypt: 1 past-hour, 6 × 24 h, 6 × week ≈ 25 runs/hour; the other 24 ≈ 12 runs/hour.
-     * The ~37 runs an hour stay under the 40 the cycle allows (maxSearchesPerCycle × 20 cycles).
-     * Measured: ~12 requests/min drew HTTP 429 after 2–3 cycles (2026-11-13); 100–150
-     * requests/hour ran 11 hours, then LinkedIn blocked nearly every cycle for over a day,
-     * allowing ~5 requests after each cooldown (2026-11-16/17).
-     */
-    searchIntervalMinutes: {
-      egypt: { 'past-hour': 10, 'past-24h': 20, 'past-week': 360, 'past-month': 720, any: 720 },
-      other: { 'past-hour': 30, 'past-24h': 60, 'past-week': 720, 'past-month': 1440, any: 1440 },
-    },
     /** A search counts as due this long before its interval ends (cycle start jitter). */
     dueSlackMs: 60_000,
-    /** Most searches started per cycle: Egypt first, then the most overdue; the rest wait. */
-    maxSearchesPerCycle: 2,
     /**
-     * Results-page requests per cycle across its searches. Each started search keeps one
-     * for its first page; the rest go to further pages. With detailFetchesPerCycle, at
-     * most 5 requests to linkedin.com per 3-minute cycle (typically ~50 an hour).
+     * How hard LinkedIn is searched: `direct` from AWS's own IPs, `proxied` once a rotating
+     * proxy is configured (SSM /jobfinder/linkedin/proxy-url; src/sources/linkedin/provider.ts).
+     * Measured direct: ~12 requests/min drew HTTP 429 after 2–3 cycles (2026-11-13); 100–150
+     * requests/hour ran 11 hours, then LinkedIn blocked nearly every cycle for days, letting
+     * ~15–20 requests an hour through (2026-11-16 to 19).
      */
-    searchPagesPerCycle: 3,
+    pacing: {
+      /**
+       * No proxy, free (owner decision 2026-11-19): only the 6 scraped searches
+       * (linkedin-searches.ts `scrape: true`). Egypt past hour every 10 min and its 24 h
+       * sweep every 2 h; remote past hour every 15 min and its 24 h sweep every 3 h; the two
+       * weekly sweeps every 12 h. ~11 search runs an hour, ~25 requests with extra pages
+       * and job pages, at most 5 per cycle (3 results pages + 2 job pages).
+       */
+      direct: {
+        searchIntervalMinutes: {
+          egypt: { 'past-hour': 10, 'past-24h': 120, 'past-week': 720, 'past-month': 1440, any: 1440 },
+          other: { 'past-hour': 15, 'past-24h': 180, 'past-week': 720, 'past-month': 1440, any: 1440 },
+        },
+        maxSearchesPerCycle: 2,
+        searchPagesPerCycle: 3,
+        detailFetchesPerCycle: 2,
+        requestGapMs: { min: 2_000, max: 6_000 },
+      },
+      /**
+       * Through the proxy (owner decision 2026-11-19): every scraped Egypt search every 15
+       * minutes, every other one hourly: 3 × 4 + 3 × 1 = 15 search runs an hour, far under
+       * the 100 the cycle allows (5 × 20). At most 11 requests per cycle (7 results pages +
+       * 4 job pages) 1–2.5 s apart, which fits the 32 s / 50 s deadlines at ~2 s per request.
+       */
+      proxied: {
+        searchIntervalMinutes: {
+          egypt: { 'past-hour': 15, 'past-24h': 15, 'past-week': 15, 'past-month': 15, any: 15 },
+          other: { 'past-hour': 60, 'past-24h': 60, 'past-week': 60, 'past-month': 60, any: 60 },
+        },
+        maxSearchesPerCycle: 5,
+        searchPagesPerCycle: 7,
+        detailFetchesPerCycle: 4,
+        requestGapMs: { min: 1_000, max: 2_500 },
+      },
+    },
     /** Cycle-wide cap on searches in flight (the scraper allows one at a time). */
     concurrency: 4,
     /**
@@ -134,12 +155,6 @@ export const limits = {
     /** Job detail requests (descriptions) stop this long into the invocation. */
     detailDeadlineMs: 50_000,
     /**
-     * Most job detail requests per cycle (Egypt first, then newest); the rest keep card data.
-     * Outside Egypt a job is accepted only when its text shows it is remote, which for most
-     * LinkedIn jobs only the job page does.
-     */
-    detailFetchesPerCycle: 2,
-    /**
      * Whole-search retries by the cycle. 0: the scraper's HTTP retries
      * (scrapeTransientRetries) are the only retry layer, so a failing search costs at most
      * 1 + scrapeTransientRetries requests per page.
@@ -147,9 +162,10 @@ export const limits = {
     maxRetries: 0,
     backoffBaseMs: 1_000,
     /**
-     * Results pages read per search, within searchPagesPerCycle: further pages only while a
-     * page still holds jobs not seen before (results are in relevance order). Requests to
-     * linkedin.com go one at a time through the domain gate (domainGate.defaultMinGapMs apart).
+     * Results pages read per search, within the pacing profile's searchPagesPerCycle:
+     * further pages only while a page still holds jobs not seen before (results are in
+     * relevance order). Requests to linkedin.com go one at a time through the domain gate,
+     * the profile's randomized requestGapMs apart.
      */
     scrapeMaxPagesPerSearch: 3,
     /** In-request retries of a 5xx/network failure (backoff ~1–2 s); the only retry layer. */
@@ -158,6 +174,13 @@ export const limits = {
     scrapeMaxPageBytes: 2 * 1024 * 1024,
     /** Unreadable cards above this share of a cycle's cards (min. 10 cards) pause the source. */
     maxMalformedRatio: 0.5,
+    /**
+     * linkedin.com answers HTTP 429 at random even to a slow, single home connection
+     * (~2 in 10 requests 4–8 s apart, measured 2026-11-19), so one 429 is routine: the cycle
+     * stops and the host rests 4 minutes (about one cycle), doubling only while 429s keep
+     * coming, at most 1 hour. The general 15-minute start left LinkedIn idle ~90% of the time.
+     */
+    rateLimitCooldownMs: { base: 4 * 60_000, max: 60 * 60_000 },
   },
   linkedinSnapshot: {
     /** Telegram lets bots download files up to 20 MB; saved result pages are far smaller. */
@@ -181,3 +204,6 @@ export const limits = {
     zeroMatchWarnAfter: 2,
   },
 } as const;
+
+/** One LinkedIn pacing profile (limits.linkedinSearch.pacing.direct / .proxied). */
+export type LinkedInPacing = (typeof limits.linkedinSearch.pacing)[keyof typeof limits.linkedinSearch.pacing];

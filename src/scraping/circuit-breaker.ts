@@ -41,11 +41,20 @@ function fmtDuration(ms: number): string {
   return minutes >= 120 ? `${Math.round(minutes / 60)} h` : `${minutes} min`;
 }
 
+/** Per-host 429 handling for hosts that throttle routinely (e.g. linkedin.com). */
+export interface RateLimitPolicy {
+  /** Cooldown after the first 429 without Retry-After; doubles per consecutive 429. */
+  baseCooldownMs: number;
+  /** Longest cooldown, however many 429s in a row. */
+  maxCooldownMs: number;
+}
+
 export function applyOutcome(
   previous: BreakerState,
   outcome: Outcome,
   nowMs: number,
   random: () => number = Math.random,
+  rateLimit: RateLimitPolicy = { baseCooldownMs: limits.breaker.rateLimitBaseCooldownMs, maxCooldownMs: limits.breaker.maxPauseMs },
 ): { state: BreakerState; transition?: BreakerTransition } {
   const s: BreakerState = { ...previous };
   const from = previous.status;
@@ -69,8 +78,12 @@ export function applyOutcome(
     }
     case 'RATE_LIMITED': {
       s.consecutive429 += 1;
-      const fallback = limits.breaker.rateLimitBaseCooldownMs * 2 ** (s.consecutive429 - 1);
-      const wait = Math.min(limits.http.maxRetryAfterMs, outcome.retryAfterMs ?? fallback);
+      // The server's Retry-After is honoured up to the general limits; only our own doubling
+      // fallback is capped by the host's policy.
+      const wait =
+        outcome.retryAfterMs !== undefined
+          ? Math.min(limits.http.maxRetryAfterMs, outcome.retryAfterMs)
+          : Math.min(rateLimit.baseCooldownMs * 2 ** (s.consecutive429 - 1), rateLimit.maxCooldownMs);
       s.cooldownUntil = nowMs + jitter(Math.min(wait, limits.breaker.maxPauseMs));
       s.status = 'COOLDOWN';
       if (s.consecutive429 === limits.breaker.rateLimitsBeforeSlowdown) {

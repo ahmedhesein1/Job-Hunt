@@ -19,7 +19,7 @@ import {
   toLinkedInProviderError,
 } from '../../../src/sources/linkedin/linkedIn-adapter';
 import { runSearchCycle, summarize } from '../../../src/sources/linkedin/orchestrator';
-import { ProviderError } from '../../../src/sources/linkedin/provider';
+import { linkedinRequestGapMs, ProviderError } from '../../../src/sources/linkedin/provider';
 import { cardMatchesFilters, type CardFacts } from '../../../src/sources/linkedin/search-match';
 import { parseLinkedInSearchPage, type LinkedInCard } from '../../../src/sources/linkedin/search-page';
 import { buildLinkedInGuestSearchUrl, guestKeywords, InvalidSearchError, REMOTE_KEYWORDS } from '../../../src/sources/linkedin/search-url';
@@ -216,8 +216,8 @@ describe('LinkedIn web search provider', () => {
     it('defaults to at most searchPagesPerCycle results pages a cycle', async () => {
       const { fetcher, starts } = paged();
       const provider = linkedInWebSearchProvider(fetcher, { seen: seenStore(), clock: () => NOW });
-      for (let i = 0; i < limits.linkedinSearch.maxSearchesPerCycle; i++) await provider.search({ ...search, id: `s${i}` }, signal());
-      expect(starts.length).toBe(limits.linkedinSearch.searchPagesPerCycle);
+      for (let i = 0; i < limits.linkedinSearch.pacing.direct.maxSearchesPerCycle; i++) await provider.search({ ...search, id: `s${i}` }, signal());
+      expect(starts.length).toBe(limits.linkedinSearch.pacing.direct.searchPagesPerCycle);
     });
 
     it('stops after the first page whose jobs were all seen in an earlier cycle', async () => {
@@ -416,7 +416,7 @@ describe('job descriptions for new jobs (#4)', () => {
       return html(GUEST_JOB);
     });
     const result = await enrichWithJobDetails(fetcher, jobs, signal());
-    expect(requests).toBe(Math.min(detailOrder(jobs).length, limits.linkedinSearch.detailFetchesPerCycle));
+    expect(requests).toBe(Math.min(detailOrder(jobs).length, limits.linkedinSearch.pacing.direct.detailFetchesPerCycle));
     expect(result.jobs).toHaveLength(jobs.length);
     expect(result.jobs.filter((j) => j.description).length).toBe(requests);
   });
@@ -493,5 +493,30 @@ describe('card filters (only what a card states is checked)', () => {
 describe('LinkedIn status 999', () => {
   it('classifies 999 as a rate limit', () => {
     expect(classifyStatus(999, new Headers(), NOW)).toEqual({ type: 'RATE_LIMITED', retryAfterMs: undefined });
+  });
+});
+
+describe('pace of requests to linkedin.com', () => {
+  it('draws each gap at random within requestGapMs', () => {
+    const { min, max } = limits.linkedinSearch.pacing.direct.requestGapMs;
+    expect(linkedinRequestGapMs(() => 0)).toBe(min);
+    expect(linkedinRequestGapMs(() => 0.999999)).toBe(max);
+    const gaps = Array.from({ length: 200 }, () => linkedinRequestGapMs());
+    expect(gaps.every((g) => g >= min && g <= max)).toBe(true);
+    expect(new Set(gaps).size).toBeGreaterThan(50);
+  });
+
+  it.each(['direct', 'proxied'] as const)('a full %s cycle at the longest gaps fits its deadlines', (name) => {
+    const pacing = limits.linkedinSearch.pacing[name];
+    const assumedRequestMs = 2_000;
+    const perRequest = pacing.requestGapMs.max + assumedRequestMs;
+    expect(pacing.searchPagesPerCycle * perRequest).toBeLessThanOrEqual(limits.linkedinSearch.deadlineMs);
+    expect((pacing.searchPagesPerCycle + pacing.detailFetchesPerCycle) * perRequest).toBeLessThanOrEqual(limits.linkedinSearch.detailDeadlineMs);
+  });
+
+  it('uses the range it is given (the proxied pacing is quicker)', () => {
+    const range = limits.linkedinSearch.pacing.proxied.requestGapMs;
+    expect(linkedinRequestGapMs(() => 0, range)).toBe(range.min);
+    expect(linkedinRequestGapMs(() => 0.999999, range)).toBe(range.max);
   });
 });
