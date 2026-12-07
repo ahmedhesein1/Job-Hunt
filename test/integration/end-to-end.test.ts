@@ -44,20 +44,24 @@ describe('fixture → Telegram (end-to-end)', () => {
     // Pin "now" right after the newest fixture job so nothing is stale or out of window.
     const newest = Math.max(...jobs.map((j) => Date.parse(j.publishedAt!)));
     const nowMs = newest + 3_600_000;
-    // Make every fixture job a remote-worldwide Node backend role so the pipeline keeps it.
+    // Make every fixture job a new remote-worldwide Node backend role so the pipeline alerts
+    // it. The fixture's own dates span weeks, and listings older than staleAfterPublishMs are
+    // stored but never alerted, so each job gets a fresh publish time.
     const matching = jobs.map((j, i) => ({
       ...j,
       title: `Backend Node.js Engineer ${i}`,
       location: 'Worldwide',
       description: 'Node.js TypeScript PostgreSQL backend services. 2+ years of experience. '.repeat(6),
       descriptionIsHtml: false,
+      publishedAt: new Date(nowMs - (i + 1) * 60_000).toISOString(),
     }));
 
     // Quiet hours off so the result does not depend on the fixture's time of day.
     const settings = { ...defaultSettings(), quietHours: { startHour: 0, endHour: 0 } };
     const stats = await processJobs(matching, { policy: sources.remoteok, settings, bootstrapped: true, sinceMs: 0, nowMs });
     expect(stats.stored).toBe(matching.length);
-    expect(stats.alerts).toBeGreaterThan(0);
+    // Every new matching job is an instant alert (the daily cap is far above the fixture size).
+    expect(stats.alerts).toBe(matching.length);
 
     // Simulate the DynamoDB stream INSERT records for the outbox items.
     const { handler: dispatch } = await import('../../src/handlers/dispatch-notification');
