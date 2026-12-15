@@ -121,6 +121,27 @@ async function recordTransport(deps: OrchestratorDeps, before: TransportState, a
   await deps.notify(`linkedin-transport:${switched.to}:${nowMs}`, text, nowMs).catch((err: unknown) => logger.warn('transport switch notice failed', { error: err }));
 }
 
+/**
+ * Tells the owner when this cycle left linkedin.com refused for `banAlertMinMs` or more
+ * (a long cooldown, or a manual-review pause). Checked right after the cycle, when the
+ * cooldown has just been set; the outbox dedupe key (transport + cooldown end) sends one
+ * message per ban, never one per cycle.
+ */
+async function alertLongBan(deps: OrchestratorDeps, transport: Transport, nowMs: number): Promise<void> {
+  const host = await deps.hostBreaker(transport).catch(() => undefined);
+  if (!host || !isBlocked(host, nowMs)) return;
+  const paused = host.status === 'MANUAL_REVIEW' || host.status === 'UNAVAILABLE';
+  // One minute of slack: the cooldown was set seconds ago, inside this cycle.
+  const long = host.cooldownUntil !== undefined && host.cooldownUntil - nowMs >= limits.linkedinSearch.banAlertMinMs - 60_000;
+  if (!paused && !long) return;
+  const via = transport === 'direct' ? '' : ` through the ${TRANSPORT_LABELS[transport]}`;
+  const text = paused
+    ? `⛔ <b>LinkedIn searches</b> are paused${via}: ${escapeHtml(host.pausedReason ?? host.status)}. They stay off until you check and send /resume linkedin-search.`
+    : `⛔ <b>LinkedIn</b> keeps refusing the bot${via} (${host.consecutive429}× in a row): searches pause until <b>${cairoClock(host.cooldownUntil!)}</b> Cairo, then resume by themselves.`;
+  const key = `linkedin-ban:${transport}:${paused ? `paused:${host.pausedAt ?? ''}` : host.cooldownUntil}`;
+  await deps.notify(key, text, nowMs).catch((err: unknown) => logger.warn('linkedin ban alert failed', { error: err }));
+}
+
 /** The DEFERRED reason while a transport's linkedin.com breaker blocks requests. */
 function hostDeferral(host: BreakerState, transport: Transport): string {
   const until = host.cooldownUntil !== undefined ? ` until ${cairoClock(host.cooldownUntil)} Cairo` : '';
@@ -278,6 +299,7 @@ export async function runCycle(deps: OrchestratorDeps = defaultDeps): Promise<Ru
     }
 
     await finishTransport(result);
+    await alertLongBan(deps, transport, deps.nowMs());
     const counts = summarize(result.outcomes);
     const status = runStatus(result);
     const problem = contentProblem(result);

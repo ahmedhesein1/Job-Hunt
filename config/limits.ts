@@ -191,6 +191,12 @@ export const limits = {
     rateLimitRetries: 2,
     rateLimitRetryDelayMs: { min: 4_000, max: 7_000 },
     /** The automatic transport chain (src/sources/linkedin/transport.ts). */
+    /**
+     * Telegram alert when linkedin.com stays refused for at least this long: a cooldown that
+     * reaches it after a cycle (rateLimitCooldownMs tops out at 1 h), a long Retry-After,
+     * or a manual-review pause. One alert per ban.
+     */
+    banAlertMinMs: 60 * 60_000,
     transport: {
       /** Cycles in a row with every request refused before moving to the next transport. */
       switchAfterFailedCycles: 3,

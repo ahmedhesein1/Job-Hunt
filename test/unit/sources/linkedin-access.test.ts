@@ -338,6 +338,47 @@ describe('LinkedIn orchestrator cycle', () => {
     expect(chain.state?.current).toBe('direct');
   });
 
+  describe('Telegram alert when LinkedIn is banned for 1 hour or more', () => {
+    const refusing: LinkedInSearchProvider = {
+      id: 'test',
+      concurrency: 1,
+      search: async () => {
+        throw new ProviderError('RATE_LIMITED', 'linkedin: RATE_LIMITED (HTTP 429)');
+      },
+    };
+    /** Open before the cycle, `after` once the cycle has run (as the domain gate would leave it). */
+    const breakerAfterCycle = (after: BreakerState) => {
+      let calls = 0;
+      return async () => (calls++ === 0 ? undefined : after);
+    };
+
+    it('a cooldown of an hour or more sends one alert with the time searches resume', async () => {
+      const chain = makeTransports();
+      const banned: BreakerState = { ...initialBreaker(), status: 'COOLDOWN', consecutive429: 5, cooldownUntil: NOW + 62 * MIN };
+      await runCycle(deps(refusing, makeSeen(), breakerAfterCycle(banned), chain));
+      expect(chain.notices).toHaveLength(1);
+      // 11:02 UTC is 13:02 in Cairo (UTC+2 in November).
+      expect(chain.notices[0]).toContain('pause until <b>13:02</b> Cairo');
+      expect(chain.notices[0]).toContain('5× in a row');
+    });
+
+    it('a short cooldown sends nothing', async () => {
+      const chain = makeTransports();
+      const brief: BreakerState = { ...initialBreaker(), status: 'COOLDOWN', consecutive429: 2, cooldownUntil: NOW + 8 * MIN };
+      await runCycle(deps(refusing, makeSeen(), breakerAfterCycle(brief), chain));
+      expect(chain.notices).toHaveLength(0);
+    });
+
+    it('a manual-review pause says how to resume', async () => {
+      const chain = makeTransports();
+      const paused: BreakerState = { ...initialBreaker(), status: 'MANUAL_REVIEW', pausedReason: 'anti-bot challenge (captcha)', pausedAt: NOW };
+      await runCycle(deps(refusing, makeSeen(), breakerAfterCycle(paused), chain));
+      expect(chain.notices).toHaveLength(1);
+      expect(chain.notices[0]).toContain('/resume linkedin-search');
+      expect(chain.notices[0]).toContain('anti-bot challenge (captcha)');
+    });
+  });
+
   it('does not overlap cycles', async () => {
     mocks.acquireLock.mockResolvedValue(false);
     expect(await runCycle(deps(undefined))).toBeUndefined();
