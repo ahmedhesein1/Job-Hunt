@@ -25,7 +25,7 @@ Parameters:
   LinkedInProxyListParam:
     Type: String
     Default: /jobfinder/linkedin/proxy-list-url
-    Description: Optional SSM SecureString with your proxy provider's list-download URL (one proxy per line), used when direct requests to linkedin.com keep failing. Absent or "none" = not used.
+    Description: Optional SSM SecureString with your proxy provider's list-download URL (one proxy per line) or webshare:<API key>, used when direct requests to linkedin.com keep failing. Absent or "none" = not used.
   GmailOAuthParam:
     Type: String
     Default: /jobfinder/gmail/oauth

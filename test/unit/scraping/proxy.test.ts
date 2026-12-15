@@ -81,6 +81,25 @@ describe('proxy list from the provider', () => {
     expect(calls).toBe(2);
   });
 
+  it('reads the list from the Webshare API with a key, skipping invalid proxies, never echoing the key', async () => {
+    resetProxyListCache();
+    let auth: string | null = null;
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      auth = new Headers(init.headers).get('authorization');
+      return Response.json({ results: [
+        { proxy_address: '1.2.3.4', port: 6014, username: 'u', password: 'p', valid: true },
+        { proxy_address: '5.6.7.8', port: 6361, username: 'u', password: 'p', valid: false },
+      ] });
+    }) as unknown as typeof fetch;
+    expect(await loadProxyList('webshare:SECRETKEY', 0, fetchImpl)).toEqual(['http://u:p@1.2.3.4:6014']);
+    expect(auth).toBe('Token SECRETKEY');
+    resetProxyListCache();
+    const refused = (async () => new Response('{"detail":"Invalid token."}', { status: 401 })) as unknown as typeof fetch;
+    const err = (await loadProxyList('webshare:SECRETKEY', 0, refused).catch((e: unknown) => e)) as Error;
+    expect(err.message).toContain('HTTP 401 (check the API key)');
+    expect(err.message).not.toContain('SECRETKEY');
+  });
+
   it('refuses a plain-http list URL and an empty list', async () => {
     resetProxyListCache();
     await expect(loadProxyList('http://proxy.example.com/list', 0, (async () => new Response('1.2.3.4:80')) as unknown as typeof fetch)).rejects.toThrow('https');
