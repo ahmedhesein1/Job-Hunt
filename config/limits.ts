@@ -190,6 +190,21 @@ export const limits = {
      */
     rateLimitRetries: 2,
     rateLimitRetryDelayMs: { min: 4_000, max: 7_000 },
+    /** The automatic transport chain (src/sources/linkedin/transport.ts). */
+    transport: {
+      /** Cycles in a row with every request refused before moving to the next transport. */
+      switchAfterFailedCycles: 3,
+      /** While on a costlier transport, try the cheapest (direct) again this often. */
+      probeCheapestEveryMs: 6 * 60 * 60_000,
+      /** The downloaded proxy list is fetched again this often. */
+      proxyListRefreshMs: 6 * 60 * 60_000,
+      /** A proxy that fails to connect is skipped this long. */
+      badProxyRestMs: 30 * 60_000,
+      /** Size cap for the downloaded proxy list. */
+      proxyListMaxBytes: 1024 * 1024,
+      /** At most this many proxies from the list are used. */
+      proxyListMaxEntries: 200,
+    },
   },
   linkedinSnapshot: {
     /** Telegram lets bots download files up to 20 MB; saved result pages are far smaller. */

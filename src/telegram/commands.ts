@@ -27,6 +27,10 @@ import { isBlocked, resetBreaker } from '../scraping/circuit-breaker';
 import { boardApiHost } from '../sources/ats/common';
 import type { InlineKeyboard } from './bot';
 import { LINKEDIN_HOSTS } from '../sources/linkedin/search-url';
+import { transportGateStore } from '../sources/linkedin/provider';
+import { TRANSPORT_LABELS, type Transport } from '../sources/linkedin/transport';
+import type { GateRecord } from '../scraping/domain-gate';
+import { getTransportState } from '../data/transport';
 import { linkedinSearchesReply } from './linkedin';
 import { alertKeyboard, DISMISS_REASONS, listKeyboard, reasonKeyboard, statusKeyboard, type ParsedCallback } from './keyboards';
 
@@ -110,21 +114,29 @@ async function queueDepth(envName: string): Promise<number | undefined> {
   return Number(result.Attributes?.ApproximateNumberOfMessages ?? 0);
 }
 
+/** The transport LinkedIn currently uses and its linkedin.com host record. */
+async function linkedinTransportGate(): Promise<{ transport: Transport; gate: GateRecord | undefined }> {
+  const transport = (await getTransportState('linkedin-search'))?.current ?? 'direct';
+  return { transport, gate: await transportGateStore(transport).get(LINKEDIN_HOSTS[0]) };
+}
+
 async function status(): Promise<Reply> {
   const now = Date.now();
   const ids = Object.keys(sources) as SourceId[];
-  const [states, settings, pending, dlq, streamDlq, linkedinGate] = await Promise.all([
+  const [states, settings, pending, dlq, streamDlq, linkedinRoute] = await Promise.all([
     getSourceStates(ids),
     getSettings(),
     pendingSummary(),
     queueDepth('NOTIFICATION_DLQ_URL'),
     queueDepth('STREAM_FAILURE_QUEUE_URL'),
     // Optional extra: a failed read only hides the LinkedIn host hint, never the whole status.
-    new DynamoDomainGateStore().get(LINKEDIN_HOSTS[0]).catch(() => undefined),
+    linkedinTransportGate().catch(() => undefined),
   ]);
   // LinkedIn cycles skipped during a rate-limit cooldown are not stored as the last run,
   // so the cooldown is read from the linkedin.com host breaker itself.
+  const linkedinGate = linkedinRoute?.gate;
   const linkedinHost = linkedinGate && isBlocked(linkedinGate.breaker, now) ? linkedinGate.breaker : undefined;
+  const linkedinVia = linkedinRoute && linkedinRoute.transport !== 'direct' ? ` · 🔀 via ${TRANSPORT_LABELS[linkedinRoute.transport]}` : '';
   const lines = ['<b>Status</b>', ''];
   for (const state of states) {
     const p = sources[state.sourceId as SourceId];
@@ -151,7 +163,8 @@ async function status(): Promise<Reply> {
       : hostPaused
         ? ` · ⛔ linkedin.com ${escapeHtml(host.status)}${host.pausedReason ? `: ${escapeHtml(host.pausedReason)}` : ''} (/resume linkedin-search after checking)`
         : ` · ⏳ linkedin.com rate limit: cooling down${host.cooldownUntil !== undefined ? ` until ${cairoClock(host.cooldownUntil)} Cairo` : ''}`;
-    lines.push(`${icon} <b>${escapeHtml(p.name)}</b> — last success ${lastSuccess}${runInfo}${runDetail}${breaker}${cooling}${stale ? ' · stale' : ''}`);
+    const via = p.id === 'linkedin-search' ? linkedinVia : '';
+    lines.push(`${icon} <b>${escapeHtml(p.name)}</b> — last success ${lastSuccess}${runInfo}${runDetail}${breaker}${via}${cooling}${stale ? ' · stale' : ''}`);
   }
   lines.push('', `Active boards: ${settings.activeBoards}/${limits.boards.maxActiveBoards}`);
   // The counter belongs to `settings.day` (Cairo); it only resets at the next instant alert.
@@ -201,8 +214,10 @@ async function resumeSource(sourceId: string): Promise<Reply> {
   const [state] = await getSourceStates([sourceId]);
   if (state) await resetSourceBreaker(sourceId, resetBreaker(state.breaker));
   const gates = new DynamoDomainGateStore();
+  // LinkedIn's proxied transports keep their own host records (transport.ts).
+  const namespaces = sourceId === 'linkedin-search' ? ['', '|proxy-list', '|proxy'] : [''];
   for (const host of policy.allowedHosts) {
-    if (await gates.get(host)) await resetDomainGate(host);
+    for (const ns of namespaces) if (await gates.get(`${host}${ns}`)) await resetDomainGate(`${host}${ns}`);
   }
   return { text: `▶️ ${escapeHtml(policy.name)} resumed. It will run at its next scheduled time.` };
 }

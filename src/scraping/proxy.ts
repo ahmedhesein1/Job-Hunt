@@ -11,18 +11,26 @@ import type { FetchLike } from './http-client';
  * rotating gateway the provider picks a new exit IP per connection.
  */
 export function proxiedFetch(proxyUrl: string): FetchLike {
-  // One agent per proxy setting for the life of a warm Lambda; a changed setting closes the
-  // old agent, so connections to the proxy are never left behind cycle after cycle.
-  if (cached?.proxyUrl === proxyUrl) return cached.fetch;
-  const previous = cached;
-  cached = undefined;
-  if (previous) void previous.agent.close().catch(() => undefined);
-  const { agent, fetch } = createProxiedFetch(proxyUrl);
-  cached = { proxyUrl, agent, fetch };
-  return fetch;
+  // One agent per proxy for the life of a warm Lambda, so connections to a proxy are reused
+  // and never left behind cycle after cycle (retainProxies closes the ones no longer used).
+  const existing = agents.get(proxyUrl);
+  if (existing) return existing.fetch;
+  const created = createProxiedFetch(proxyUrl);
+  agents.set(proxyUrl, created);
+  return created.fetch;
 }
 
-let cached: { proxyUrl: string; agent: ProxyAgent; fetch: FetchLike } | undefined;
+/** Closes the agents of proxies not in `keep` (a changed setting or proxy list). */
+export function retainProxies(keep: Iterable<string>): void {
+  const wanted = new Set(keep);
+  for (const [url, entry] of agents) {
+    if (wanted.has(url)) continue;
+    agents.delete(url);
+    void entry.agent.close().catch(() => undefined);
+  }
+}
+
+const agents = new Map<string, { agent: ProxyAgent; fetch: FetchLike }>();
 
 function createProxiedFetch(proxyUrl: string): { agent: ProxyAgent; fetch: FetchLike } {
   const url = parseProxyUrl(proxyUrl);
@@ -47,12 +55,13 @@ export function parseProxyUrl(proxyUrl: string): URL {
     throw new Error('LinkedIn proxy URL is not a valid URL (expected http://user:password@host:port)');
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`LinkedIn proxy URL must be http:// or https:// (got ${url.protocol})`);
-  if (!url.hostname || !url.port) throw new Error('LinkedIn proxy URL needs a host and a port');
+  // An explicit port, or the scheme's default (URL drops :80 / :443).
+  if (!url.hostname) throw new Error('LinkedIn proxy URL needs a host');
   return url;
 }
 
 /** The proxy host for logs and status lines, without credentials. */
 export function proxyLabel(proxyUrl: string): string {
   const url = parseProxyUrl(proxyUrl);
-  return `${url.hostname}:${url.port}`;
+  return `${url.hostname}:${url.port || (url.protocol === 'https:' ? '443' : '80')}`;
 }

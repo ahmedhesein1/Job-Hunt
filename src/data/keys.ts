@@ -12,6 +12,7 @@ export type Entity =
   | 'NOTIF'
   | 'SOURCE_STATE'
   | 'SOURCE_RUN'
+  | 'SOURCE_TRANSPORT'
   | 'DOMAIN'
   | 'BOARD'
   | 'COMPANY'
@@ -34,6 +35,8 @@ export const keys = {
   notification: (notificationId: string): Key => ({ PK: `NOTIF#${notificationId}`, SK: 'META' }),
   sourceState: (sourceId: string): Key => ({ PK: `SOURCE#${sourceId}`, SK: 'STATE' }),
   sourceRun: (sourceId: string, atIso: string, runId: string): Key => ({ PK: `SOURCE#${sourceId}`, SK: `RUN#${atIso}#${runId}` }),
+  /** Which transport a source currently uses to reach its site (LinkedIn's transport chain). */
+  sourceTransport: (sourceId: string): Key => ({ PK: `SOURCE#${sourceId}`, SK: 'TRANSPORT' }),
   domainGate: (hostname: string): Key => ({ PK: `DOMAIN#${hostname.toLowerCase()}`, SK: 'GATE' }),
   board: (ats: string, token: string): Key => ({ PK: `BOARD#${ats}#${token.toLowerCase()}`, SK: 'META' }),
   company: (companyKey: string): Key => ({ PK: `COMPANY#${companyKey}`, SK: 'META' }),

@@ -2,10 +2,13 @@ import type { LinkedInSearch } from "../../../config/linkedin-searches";
 import { limits, type LinkedInPacing } from "../../../config/limits";
 import { DynamoDomainGateStore } from "../../data/domains";
 import { dynamoSeenStore } from "../../data/seen";
-import { DomainGate } from "../../scraping/domain-gate";
+import { DomainGate, namespacedGateStore, type DomainGateStore } from "../../scraping/domain-gate";
+import type { BreakerState } from "../../scraping/circuit-breaker";
+import { loadProxyList, pooledFetch } from "../../scraping/proxy-pool";
+import { orderedTransports, type Transport } from "./transport";
 import { Fetcher } from "../../scraping/fetcher";
 import { HttpClient } from "../../scraping/http-client";
-import { proxiedFetch, proxyLabel } from "../../scraping/proxy";
+import { proxiedFetch, proxyLabel, retainProxies } from "../../scraping/proxy";
 import { getOptionalSecretFromEnv } from "../../lib/secrets";
 import type { ExternalJob } from "../contract";
 import { linkedInWebSearchProvider } from "./linkedIn-adapter";
@@ -75,36 +78,77 @@ const LINKEDIN_RATE_LIMIT = {
   maxCooldownMs: limits.linkedinSearch.rateLimitCooldownMs.max,
 };
 
-/** How long a warm Lambda reuses the proxy setting before reading SSM again. */
+/** How long a warm Lambda reuses the proxy settings before reading SSM again. */
 const PROXY_SETTING_TTL_MS = 10 * 60_000;
-let proxySetting: { url: string | undefined; readAt: number } | undefined;
+const settingCache = new Map<string, { value: string | undefined; readAt: number }>();
 
 /**
- * The LinkedIn proxy URL from SSM (`LINKEDIN_PROXY_PARAM`), or undefined to connect
- * directly. A missing parameter means "no proxy"; any other SSM error fails the cycle.
+ * An optional proxy setting from SSM (the parameter named by `envName`), or undefined when
+ * it is absent or "none" (lets the owner switch it off without deleting the parameter).
+ * Any other SSM error fails the cycle.
  */
-async function linkedinProxyUrl(nowMs: number): Promise<string | undefined> {
-  if (proxySetting && nowMs - proxySetting.readAt < PROXY_SETTING_TTL_MS) return proxySetting.url;
-  const value = (await getOptionalSecretFromEnv("LINKEDIN_PROXY_PARAM"))?.trim();
-  // "none" lets the owner switch the proxy off without deleting the parameter.
-  const url = value && value.toLowerCase() !== "none" ? value : undefined;
-  proxySetting = { url, readAt: nowMs };
-  return url;
+async function proxySetting(envName: string, nowMs: number): Promise<string | undefined> {
+  const cached = settingCache.get(envName);
+  if (cached && nowMs - cached.readAt < PROXY_SETTING_TTL_MS) return cached.value;
+  const raw = (await getOptionalSecretFromEnv(envName))?.trim();
+  const value = raw && raw.toLowerCase() !== "none" ? raw : undefined;
+  settingCache.set(envName, { value, readAt: nowMs });
+  return value;
 }
 
+/** SSM settings behind each transport (template.yaml parameters). */
+const PROXY_URL_ENV = "LINKEDIN_PROXY_PARAM";
+const PROXY_LIST_ENV = "LINKEDIN_PROXY_LIST_PARAM";
+
+/** The transports the owner has configured, in chain order; direct always. */
+export async function configuredTransports(nowMs: number): Promise<Transport[]> {
+  const [list, url] = await Promise.all([proxySetting(PROXY_LIST_ENV, nowMs), proxySetting(PROXY_URL_ENV, nowMs)]);
+  return orderedTransports([...(list ? (["proxy-list"] as const) : []), ...(url ? (["proxy"] as const) : [])]);
+}
+
+/** Each transport keeps its own linkedin.com spacing and breaker (direct: the plain record). */
+export function transportGateStore(transport: Transport, inner: DomainGateStore = new DynamoDomainGateStore()): DomainGateStore {
+  return transport === "direct" ? inner : namespacedGateStore(inner, transport);
+}
+
+/** linkedin.com's host breaker for one transport. */
+export async function linkedinHostBreaker(transport: Transport): Promise<BreakerState | undefined> {
+  return (await transportGateStore(transport).get(LINKEDIN_HOSTS[0]))?.breaker;
+}
+
+/** The HTTP client for a transport, and a label for run records. */
+async function transportClient(transport: Transport, nowMs: number): Promise<{ http: HttpClient; label: string }> {
+  if (transport === "proxy") {
+    const url = await proxySetting(PROXY_URL_ENV, nowMs);
+    if (!url) throw new Error("LinkedIn proxy URL is not configured");
+    retainProxies([url, ...(lastList ?? [])]);
+    return { http: new HttpClient({ fetchImpl: proxiedFetch(url) }), label: `via proxy ${proxyLabel(url)}` };
+  }
+  if (transport === "proxy-list") {
+    const listUrl = await proxySetting(PROXY_LIST_ENV, nowMs);
+    if (!listUrl) throw new Error("LinkedIn proxy list URL is not configured");
+    const proxies = await loadProxyList(listUrl, nowMs);
+    lastList = proxies;
+    const url = await proxySetting(PROXY_URL_ENV, nowMs);
+    retainProxies([...proxies, ...(url ? [url] : [])]);
+    return { http: new HttpClient({ fetchImpl: pooledFetch(proxies) }), label: `via proxy list (${proxies.length} proxies)` };
+  }
+  return { http: new HttpClient(), label: "" };
+}
+let lastList: string[] | undefined;
+
 /**
- * The provider for the 3-minute search cycle: the LinkedIn web search scraper. Its
- * requests share the persisted domain gate, so linkedin.com spacing and breaker state
- * carry across cycles and invocations. When a proxy is configured, requests to
- * linkedin.com go through it (src/scraping/proxy.ts).
+ * The provider for the 3-minute search cycle over one transport (transport.ts). Its
+ * requests share the persisted domain gate of that transport, so linkedin.com spacing and
+ * breaker state carry across cycles and invocations. Through a proxy it may search harder
+ * (pacing.proxied: requests are spread over many IPs).
  */
-export async function linkedinProvider(cycleId: string): Promise<LinkedInSearchProvider> {
-  const proxyUrl = await linkedinProxyUrl(Date.now());
-  // A rotating proxy spreads requests over many IPs, so it may search harder (limits.ts).
-  const pacing: LinkedInPacing = proxyUrl ? limits.linkedinSearch.pacing.proxied : limits.linkedinSearch.pacing.direct;
+export async function linkedinProvider(cycleId: string, transport: Transport = "direct"): Promise<LinkedInSearchProvider> {
+  const { http, label } = await transportClient(transport, Date.now());
+  const pacing: LinkedInPacing = transport === "direct" ? limits.linkedinSearch.pacing.direct : limits.linkedinSearch.pacing.proxied;
   const gap = pacing.requestGapMs;
   const fetcher = new Fetcher(
-    new DomainGate(new DynamoDomainGateStore(), cycleId, {
+    new DomainGate(transportGateStore(transport), cycleId, {
       // A fixed minimum (gap.min) plus a random extra on each release: no fixed rhythm.
       minGapMs: (host) => (isLinkedInHost(host) ? gap.min : limits.domainGate.defaultMinGapMs),
       gapJitterMs: (host) => (isLinkedInHost(host) ? linkedinRequestGapMs(Math.random, gap) - gap.min : 0),
@@ -112,7 +156,7 @@ export async function linkedinProvider(cycleId: string): Promise<LinkedInSearchP
       maxInlineWaitMs: gap.max + 1_000,
       rateLimitPolicy: (host) => (isLinkedInHost(host) ? LINKEDIN_RATE_LIMIT : undefined),
     }),
-    new HttpClient(proxyUrl ? { fetchImpl: proxiedFetch(proxyUrl) } : {}),
+    http,
   );
   const provider = linkedInWebSearchProvider(fetcher, {
     seen: dynamoSeenStore,
@@ -120,7 +164,7 @@ export async function linkedinProvider(cycleId: string): Promise<LinkedInSearchP
     searchesPerCycle: pacing.maxSearchesPerCycle,
     detailFetches: pacing.detailFetchesPerCycle,
   });
-  return { ...provider, pacing, id: proxyUrl ? `${provider.id} via proxy ${proxyLabel(proxyUrl)}` : provider.id };
+  return { ...provider, pacing, id: label ? `${provider.id} ${label}` : provider.id };
 }
 
 /** A random gap between two requests to linkedin.com: no fixed rhythm (pacing requestGapMs). */

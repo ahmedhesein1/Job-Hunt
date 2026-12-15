@@ -156,3 +156,21 @@ export class InMemoryDomainGateStore implements DomainGateStore {
     return r ? structuredClone(r) : undefined;
   }
 }
+
+/**
+ * The same store under separate host records (`<hostname>|<namespace>`), so requests sent
+ * a different way (e.g. through a proxy) have their own spacing and breaker: a cooldown
+ * on the direct route never blocks the proxied one, and the other way round.
+ */
+export function namespacedGateStore(inner: DomainGateStore, namespace: string): DomainGateStore {
+  const key = (hostname: string) => `${hostname}|${namespace}`;
+  const unmap = (record: GateRecord | undefined, hostname: string): GateRecord | undefined => (record ? { ...record, hostname } : undefined);
+  return {
+    async tryAcquire(hostname, owner, nowMs, leaseMs) {
+      const result = await inner.tryAcquire(key(hostname), owner, nowMs, leaseMs);
+      return result.ok ? { ok: true, record: { ...result.record, hostname } } : { ok: false, record: unmap(result.record, hostname) };
+    },
+    release: (hostname, owner, update) => inner.release(key(hostname), owner, update),
+    get: async (hostname) => unmap(await inner.get(key(hostname)), hostname),
+  };
+}

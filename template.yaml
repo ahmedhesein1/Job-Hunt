@@ -22,6 +22,10 @@ Parameters:
     Type: String
     Default: /jobfinder/linkedin/proxy-url
     Description: Optional SSM SecureString with the rotating proxy for linkedin.com requests (http://user:password@host:port). Absent or "none" = direct.
+  LinkedInProxyListParam:
+    Type: String
+    Default: /jobfinder/linkedin/proxy-list-url
+    Description: Optional SSM SecureString with your proxy provider's list-download URL (one proxy per line), used when direct requests to linkedin.com keep failing. Absent or "none" = not used.
   GmailOAuthParam:
     Type: String
     Default: /jobfinder/gmail/oauth
@@ -456,11 +460,14 @@ Resources:
       Environment:
         Variables:
           LINKEDIN_PROXY_PARAM: !Ref LinkedInProxyParam
+          LINKEDIN_PROXY_LIST_PARAM: !Ref LinkedInProxyListParam
       Policies:
         - Statement:
             - Effect: Allow
               Action: [ssm:GetParameter]
-              Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${LinkedInProxyParam}'
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${LinkedInProxyParam}'
+                - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${LinkedInProxyListParam}'
             - Effect: Allow
               Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:BatchGetItem, dynamodb:BatchWriteItem, dynamodb:ConditionCheckItem]
               Resource: !GetAtt JobsTable.Arn

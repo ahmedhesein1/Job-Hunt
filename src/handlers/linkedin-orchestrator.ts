@@ -3,33 +3,63 @@ import { limits, type LinkedInPacing } from '../../config/limits';
 import { LINKEDIN_GEO, linkedinSearches, scrapedSearches, type LinkedInSearch } from '../../config/linkedin-searches';
 import { sources } from '../../config/sources';
 import { PROCESSING_FAILED, processJobs, windowStart, type PipelineStats } from '../core/pipeline';
-import { DynamoDomainGateStore } from '../data/domains';
 import { dynamoSeenStore, type SeenStore } from '../data/seen';
 import { getSettings } from '../data/settings';
+import { putTextNotification } from '../data/outbox';
+import { getTransportState, saveTransportState } from '../data/transport';
 import { acquireLock, getSourceState, recordRun, releaseLock, saveSourceState, type RunSummary } from '../data/sources';
 import { logger } from '../lib/logger';
 import { cairoClock } from '../lib/time';
 import { withUsage } from '../lib/usage';
 import { notifyBreakerTransition } from '../notifications/breaker-alert';
+import { escapeHtml } from '../notifications/formatting';
 import { applyOutcome, isBlocked, type BreakerState } from '../scraping/circuit-breaker';
 import type { ExternalJob } from '../sources/contract';
 import { runSearchCycle, summarize, type CycleResult } from '../sources/linkedin/orchestrator';
-import { linkedinProvider, type EnrichResult, type LinkedInSearchProvider } from '../sources/linkedin/provider';
-import { LINKEDIN_HOSTS } from '../sources/linkedin/search-url';
+import { configuredTransports, linkedinHostBreaker, linkedinProvider, type EnrichResult, type LinkedInSearchProvider } from '../sources/linkedin/provider';
+import {
+  cycleSignal,
+  initialTransport,
+  nextTransport,
+  pickTransport,
+  TRANSPORT_LABELS,
+  type Transport,
+  type TransportState,
+  type TransportSwitch,
+} from '../sources/linkedin/transport';
 
 const policy = sources['linkedin-search'];
 const LOCK = 'source:linkedin-search';
 
 export interface OrchestratorDeps {
-  provider: (cycleId: string) => LinkedInSearchProvider | undefined | Promise<LinkedInSearchProvider | undefined>;
+  provider: (cycleId: string, transport: Transport) => LinkedInSearchProvider | undefined | Promise<LinkedInSearchProvider | undefined>;
   nowMs: () => number;
   /** Jobs processed in an earlier cycle (only new ones go through the pipeline). */
   seen: Pick<SeenStore, 'unseen' | 'markSeen'>;
-  /** linkedin.com's host breaker: while it cools down after a rate limit, no cycle runs. */
-  hostBreaker: () => Promise<BreakerState | undefined>;
+  /** linkedin.com's host breaker for a transport: while it cools down, that transport waits. */
+  hostBreaker: (transport: Transport) => Promise<BreakerState | undefined>;
+  /** The automatic transport chain: what is configured, and where the chain stands. */
+  transports: {
+    available: (nowMs: number) => Promise<Transport[]>;
+    load: () => Promise<TransportState | undefined>;
+    save: (state: TransportState) => Promise<void>;
+  };
+  /** Tells the owner (Telegram) when the chain moves to another transport. */
+  notify: (dedupeKey: string, text: string, nowMs: number) => Promise<unknown>;
 }
 
-const defaultDeps: OrchestratorDeps = { provider: linkedinProvider, nowMs: Date.now, seen: dynamoSeenStore, hostBreaker: linkedinHostBreaker };
+const defaultDeps: OrchestratorDeps = {
+  provider: linkedinProvider,
+  nowMs: Date.now,
+  seen: dynamoSeenStore,
+  hostBreaker: linkedinHostBreaker,
+  transports: {
+    available: configuredTransports,
+    load: () => getTransportState(policy.id),
+    save: (state) => saveTransportState(policy.id, state),
+  },
+  notify: putTextNotification,
+};
 
 /** How often a search runs, from its date-posted window. */
 export function searchIntervalMs(search: LinkedInSearch, pacing: LinkedInPacing = limits.linkedinSearch.pacing.direct): number {
@@ -71,9 +101,31 @@ export function dueSearches(
     .map(({ search }) => search);
 }
 
-/** linkedin.com's host breaker (shared with the fetcher's domain gate). */
-async function linkedinHostBreaker(): Promise<BreakerState | undefined> {
-  return (await new DynamoDomainGateStore().get(LINKEDIN_HOSTS[0]))?.breaker;
+/** The configured transports; on a settings error, direct only (and the error is logged). */
+async function availableTransports(deps: OrchestratorDeps, nowMs: number): Promise<Transport[]> {
+  try {
+    return await deps.transports.available(nowMs);
+  } catch (err) {
+    logger.error('linkedin transport settings unreadable; using direct only', { error: err });
+    return ['direct'];
+  }
+}
+
+/** Saves the chain state; tells the owner when it moved to another transport. */
+async function recordTransport(deps: OrchestratorDeps, before: TransportState, after: TransportState, switched: TransportSwitch | undefined, nowMs: number): Promise<void> {
+  const changed = JSON.stringify(before) !== JSON.stringify(after);
+  if (changed) await deps.transports.save(after).catch((err: unknown) => logger.warn('linkedin transport state not saved', { error: err }));
+  if (!switched) return;
+  logger.info('linkedin transport switched', { ...switched });
+  const text = `🔀 <b>LinkedIn searches</b> now go ${TRANSPORT_LABELS[switched.to] === 'direct' ? 'direct (free)' : `through the ${TRANSPORT_LABELS[switched.to]}`}: ${escapeHtml(switched.reason)}.`;
+  await deps.notify(`linkedin-transport:${switched.to}:${nowMs}`, text, nowMs).catch((err: unknown) => logger.warn('transport switch notice failed', { error: err }));
+}
+
+/** The DEFERRED reason while a transport's linkedin.com breaker blocks requests. */
+function hostDeferral(host: BreakerState, transport: Transport): string {
+  const until = host.cooldownUntil !== undefined ? ` until ${cairoClock(host.cooldownUntil)} Cairo` : '';
+  const via = transport === 'direct' ? '' : ` (${TRANSPORT_LABELS[transport]})`;
+  return `linkedin.com${via} ${host.status === 'COOLDOWN' ? `rate limit (${host.consecutive429}× in a row): cooling down` : `${host.status}${host.pausedReason ? `: ${host.pausedReason}` : ''}`}${until}`;
 }
 
 /** Last-run times after this cycle: searches that completed (any result) are stamped. */
@@ -148,24 +200,34 @@ export async function runCycle(deps: OrchestratorDeps = defaultDeps): Promise<Ru
       run = summaryOf('DEFERRED', `breaker ${state.breaker.status}${state.breaker.pausedReason ? `: ${state.breaker.pausedReason}` : ''}`);
       return run;
     }
-    // linkedin.com is cooling down after a rate limit: a request now would only be refused
-    // by the domain gate. Searches stay due and run once the cooldown ends.
-    const host = await deps.hostBreaker();
+    // The transport chain: the cheapest configured transport that works (transport.ts).
+    const available = await availableTransports(deps, startedAt);
+    const before = (await deps.transports.load().catch(() => undefined)) ?? initialTransport(startedAt);
+    let { transport, probing } = pickTransport(before, available, startedAt);
+    // A transport cooling down after rate limits waits; a probe of the cheapest one that is
+    // still cooling down simply does not happen this cycle.
+    let host = await deps.hostBreaker(transport);
+    if (probing && host && isBlocked(host, startedAt)) {
+      ({ transport } = pickTransport({ ...before, lastProbeAt: startedAt }, available, startedAt));
+      probing = false;
+      host = await deps.hostBreaker(transport);
+    }
     if (host && isBlocked(host, startedAt)) {
-      const until = host.cooldownUntil !== undefined ? ` until ${cairoClock(host.cooldownUntil)} Cairo` : '';
-      run = summaryOf('DEFERRED', `linkedin.com ${host.status === 'COOLDOWN' ? `rate limit (${host.consecutive429}× in a row): cooling down` : `${host.status}${host.pausedReason ? `: ${host.pausedReason}` : ''}`}${until}`);
+      run = summaryOf('DEFERRED', hostDeferral(host, transport));
       return run;
     }
     // The provider decides the pace (direct, or harder through a proxy), so it comes first.
-    // A provider that cannot be built (e.g. an unreadable or malformed proxy setting) is
-    // recorded as a failed run, so /status shows why LinkedIn is not searching.
+    // A provider that cannot be built (e.g. an unreadable proxy setting or list) counts as a
+    // refused cycle for its transport, so the chain moves on; the run records why.
     let provider: LinkedInSearchProvider | undefined;
     try {
-      provider = await deps.provider(cycleId);
+      provider = await deps.provider(cycleId, transport);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      logger.error('linkedin provider unavailable', { cycleId, error: err });
-      run = summaryOf('FAILED', `LinkedIn provider unavailable: ${reason.slice(0, 200)}`);
+      logger.error('linkedin provider unavailable', { cycleId, transport, error: err });
+      const next = nextTransport(before, transport, probing, 'refused', available, startedAt);
+      await recordTransport(deps, before, next.state, next.switched, deps.nowMs());
+      run = summaryOf('FAILED', `LinkedIn provider unavailable (${TRANSPORT_LABELS[transport]}): ${reason.slice(0, 200)}`);
       return run;
     }
     const lastRun = state.cursor ?? {};
@@ -174,6 +236,10 @@ export async function runCycle(deps: OrchestratorDeps = defaultDeps): Promise<Ru
       run = summaryOf('SKIPPED', 'no search due');
       return run;
     }
+    const finishTransport = async (result: Pick<CycleResult, 'outcomes'>) => {
+      const next = nextTransport(before, transport, probing, cycleSignal(result), available, startedAt);
+      await recordTransport(deps, before, next.state, next.switched, deps.nowMs());
+    };
 
     const result = await runSearchCycle(due, provider, {
       concurrency: limits.linkedinSearch.concurrency,
@@ -211,6 +277,7 @@ export async function runCycle(deps: OrchestratorDeps = defaultDeps): Promise<Ru
       if (done.length > 0) await deps.seen.markSeen(done, deps.nowMs()).catch((err: unknown) => logger.warn('linkedin markSeen failed', { error: err }));
     }
 
+    await finishTransport(result);
     const counts = summarize(result.outcomes);
     const status = runStatus(result);
     const problem = contentProblem(result);

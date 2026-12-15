@@ -2,6 +2,7 @@ import { createServer, type Server } from 'node:http';
 import { connect, type AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseProxyUrl, proxiedFetch, proxyLabel } from '../../../src/scraping/proxy';
+import { loadProxyList, parseProxyList, pooledFetch, resetProxyListCache } from '../../../src/scraping/proxy-pool';
 
 /** A local target and a local CONNECT proxy that records what reached it. */
 let target: Server;
@@ -26,6 +27,8 @@ beforeAll(async () => {
   await Promise.all([new Promise<void>((r) => target.listen(0, '127.0.0.1', r)), new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r))]);
 });
 
+const targetServer = () => target;
+
 afterAll(async () => {
   await Promise.all([new Promise((r) => target.close(r)), new Promise((r) => proxy.close(r))]);
 });
@@ -46,9 +49,51 @@ describe('LinkedIn proxy', () => {
 
   it('rejects malformed settings without echoing credentials', () => {
     expect(() => parseProxyUrl('socks5://u:secret@host:1080')).toThrow('must be http:// or https://');
-    expect(() => parseProxyUrl('http://u:secret@host')).toThrow('needs a host and a port');
+    expect(() => parseProxyUrl('http://u:secret@')).toThrow(/needs a host|not a valid URL/);
+    expect(proxyLabel('http://u:secret@gate.example.com')).toBe('gate.example.com:80');
     expect(() => parseProxyUrl('not a url secret')).toThrow(/not a valid URL/);
     expect(() => parseProxyUrl('not a url secret')).not.toThrow(/secret/);
     expect(proxyLabel('http://u:secret@gate.example.com:7000')).toBe('gate.example.com:7000');
+  });
+});
+
+describe('proxy list from the provider', () => {
+  it('reads host:port:user:pass, host:port and URL lines; skips comments and junk', () => {
+    const list = ['# provider list', '1.2.3.4:8080:alice:p@ss', '5.6.7.8:3128', 'http://bob:pw@9.9.9.9:80', 'garbage', 'socks5://x:y@1.1.1.1:1080', ''].join('\n');
+    expect(parseProxyList(list)).toEqual(['http://alice:p%40ss@1.2.3.4:8080', 'http://5.6.7.8:3128', 'http://bob:pw@9.9.9.9:80']);
+  });
+
+  it('downloads at most every refresh interval and keeps the last good list when a refresh fails', async () => {
+    resetProxyListCache();
+    let calls = 0;
+    let fail = false;
+    const fetchImpl = (async () => {
+      calls += 1;
+      if (fail) throw new Error('network down');
+      return new Response('1.2.3.4:8080:u:p\n');
+    }) as unknown as typeof fetch;
+    const url = 'https://proxy.example.com/list/TOKEN';
+    expect(await loadProxyList(url, 0, fetchImpl)).toEqual(['http://u:p@1.2.3.4:8080']);
+    await loadProxyList(url, 60_000, fetchImpl);
+    expect(calls).toBe(1);
+    fail = true;
+    expect(await loadProxyList(url, 7 * 3_600_000, fetchImpl)).toEqual(['http://u:p@1.2.3.4:8080']);
+    expect(calls).toBe(2);
+  });
+
+  it('refuses a plain-http list URL and an empty list', async () => {
+    resetProxyListCache();
+    await expect(loadProxyList('http://proxy.example.com/list', 0, (async () => new Response('1.2.3.4:80')) as unknown as typeof fetch)).rejects.toThrow('https');
+    await expect(loadProxyList('https://proxy.example.com/list', 0, (async () => new Response('# nothing')) as unknown as typeof fetch)).rejects.toThrow('no usable proxies');
+  });
+
+  it('rotates through the list and rests a proxy that fails to connect', async () => {
+    const dead = 'http://u:p@127.0.0.1:1';
+    const live = `http://u:p@127.0.0.1:${portOf(proxy)}`;
+    const fetchVia = pooledFetch([dead, live], Date.now, () => 0);
+    const target = `http://127.0.0.1:${portOf(targetServer())}/jobs`;
+    await expect(fetchVia(target, { method: 'GET' })).rejects.toThrow();
+    // The dead proxy rests: the next requests all go through the live one.
+    for (let i = 0; i < 3; i++) expect(await (await fetchVia(target, { method: 'GET' })).text()).toBe('hello from target');
   });
 });

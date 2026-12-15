@@ -4,6 +4,7 @@ import { linkedinSearches, scrapedSearches, type LinkedInSearch } from '../../..
 import { initialBreaker, type BreakerState } from '../../../src/scraping/circuit-breaker';
 import type { ExternalJob } from '../../../src/sources/contract';
 import { ProviderError, type LinkedInSearchProvider } from '../../../src/sources/linkedin/provider';
+import type { Transport, TransportState } from '../../../src/sources/linkedin/transport';
 
 const mocks = vi.hoisted(() => ({
   acquireLock: vi.fn(),
@@ -49,11 +50,38 @@ function makeSeen(known: string[] = []) {
 }
 
 const firstDue = dueSearches(scrapedSearches, {}, NOW);
-const deps = (provider: LinkedInSearchProvider | undefined, seen = makeSeen(), hostBreaker: () => Promise<BreakerState | undefined> = async () => undefined) => ({
+/** In-memory transport chain: direct only unless a test configures more. */
+function makeTransports(available: Transport[] = ['direct'], initial?: TransportState) {
+  let state = initial;
+  const notices: string[] = [];
+  return {
+    notices,
+    get state() {
+      return state;
+    },
+    transports: {
+      available: async () => available,
+      load: async () => state,
+      save: async (next: TransportState) => {
+        state = next;
+      },
+    },
+    notify: async (_key: string, text: string) => notices.push(text),
+  };
+}
+
+const deps = (
+  provider: LinkedInSearchProvider | undefined,
+  seen = makeSeen(),
+  hostBreaker: (transport: Transport) => Promise<BreakerState | undefined> = async () => undefined,
+  chain = makeTransports(),
+) => ({
   provider: () => provider,
   nowMs: () => NOW,
   seen,
   hostBreaker,
+  transports: chain.transports,
+  notify: chain.notify,
 });
 
 describe('due searches by date-posted window (#3)', () => {
@@ -273,9 +301,41 @@ describe('LinkedIn orchestrator cycle', () => {
         throw new Error('LinkedIn proxy URL must be http:// or https:// (got socks5:)');
       },
     });
-    expect(run).toMatchObject({ status: 'FAILED', detail: 'LinkedIn provider unavailable: LinkedIn proxy URL must be http:// or https:// (got socks5:)' });
+    expect(run).toMatchObject({ status: 'FAILED', detail: 'LinkedIn provider unavailable (direct): LinkedIn proxy URL must be http:// or https:// (got socks5:)' });
     expect(mocks.recordRun).toHaveBeenCalledOnce();
     expect(mocks.releaseLock).toHaveBeenCalledOnce();
+  });
+
+  it('moves along the transport chain when LinkedIn keeps refusing, and tells the owner', async () => {
+    const chain = makeTransports(['direct', 'proxy-list']);
+    const used: Transport[] = [];
+    const refusing = (transport: Transport): LinkedInSearchProvider => ({
+      id: `test-${transport}`,
+      concurrency: 1,
+      search: async () => {
+        throw new ProviderError('RATE_LIMITED', 'linkedin: RATE_LIMITED (HTTP 429)');
+      },
+    });
+    const cycleDeps = { ...deps(undefined, makeSeen(), async () => undefined, chain), provider: (_id: string, transport: Transport) => (used.push(transport), refusing(transport)) };
+    for (let i = 0; i < limits.linkedinSearch.transport.switchAfterFailedCycles; i++) await runCycle(cycleDeps);
+    expect(used.every((t) => t === 'direct')).toBe(true);
+    expect(chain.state).toMatchObject({ current: 'proxy-list', failedCycles: 0 });
+    expect(chain.notices).toHaveLength(1);
+    expect(chain.notices[0]).toContain('through the proxy list');
+    await runCycle(cycleDeps);
+    expect(used.at(-1)).toBe('proxy-list');
+  });
+
+  it('a transport that cannot be built (e.g. an empty proxy list) counts as refused for the chain', async () => {
+    const chain = makeTransports(['direct', 'proxy-list'], { current: 'proxy-list', failedCycles: 2, since: NOW - MIN, lastProbeAt: NOW - MIN });
+    const run = await runCycle({
+      ...deps(undefined, makeSeen(), async () => undefined, chain),
+      provider: async () => {
+        throw new Error('proxy list has no usable proxies');
+      },
+    });
+    expect(run).toMatchObject({ status: 'FAILED', detail: 'LinkedIn provider unavailable (proxy list): proxy list has no usable proxies' });
+    expect(chain.state?.current).toBe('direct');
   });
 
   it('does not overlap cycles', async () => {
