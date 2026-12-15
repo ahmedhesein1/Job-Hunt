@@ -217,6 +217,40 @@ describe('Fetcher + domain gate (§5.4–5.5)', () => {
     await expect(hasty.fetch(req, async () => 1)).rejects.toMatchObject({ reason: 'spacing' });
   });
 
+  describe('429 retries for hosts that drop requests at random', () => {
+    const limited = () => new Response('', { status: 429 });
+    const ok = () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    const retrying = { ...req, rateLimitRetries: 2, rateLimitRetryDelayMs: { min: 4_000, max: 7_000 } };
+
+    it('retries the same request after a random pause and keeps the host breaker closed', async () => {
+      const responses = [limited(), limited(), ok()];
+      const fetchImpl = vi.fn<FetchLike>(async () => responses.shift()!);
+      const { fetcher, store, sleeps } = setup(fetchImpl);
+      expect(await fetcher.fetch(retrying, async () => 'body')).toMatchObject({ kind: 'ok', value: 'body' });
+      expect(fetchImpl).toHaveBeenCalledTimes(3);
+      expect(sleeps.filter((ms) => ms >= 4_000 && ms <= 7_000)).toHaveLength(2);
+      expect((await store.get('api.example.com'))!.breaker).toMatchObject({ status: 'CLOSED', consecutive429: 0 });
+    });
+
+    it('a request refused after every retry cools the host down once', async () => {
+      const fetchImpl = vi.fn<FetchLike>(async () => limited());
+      const { fetcher, store } = setup(fetchImpl);
+      const err = await fetcher.fetch(retrying, async () => 1).catch((e: unknown) => e);
+      expect((err as SourceHttpError).outcome.type).toBe('RATE_LIMITED');
+      expect(fetchImpl).toHaveBeenCalledTimes(3);
+      expect((await store.get('api.example.com'))!.breaker).toMatchObject({ status: 'COOLDOWN', consecutive429: 1 });
+    });
+
+    it('does not retry when the server asks for a longer wait, nor without the option', async () => {
+      const longWait = vi.fn<FetchLike>(async () => new Response('', { status: 429, headers: { 'retry-after': '600' } }));
+      await expect(setup(longWait).fetcher.fetch(retrying, async () => 1)).rejects.toBeInstanceOf(SourceHttpError);
+      expect(longWait).toHaveBeenCalledTimes(1);
+      const plain = vi.fn<FetchLike>(async () => limited());
+      await expect(setup(plain).fetcher.fetch(req, async () => 1)).rejects.toBeInstanceOf(SourceHttpError);
+      expect(plain).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('treats 304 as success without reading a body', async () => {
     const { fetcher } = setup(async () => new Response(null, { status: 304 }));
     const consume = vi.fn();

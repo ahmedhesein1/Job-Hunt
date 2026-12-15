@@ -304,7 +304,7 @@ describe('LinkedIn web search provider', () => {
   it.each([
     [429, 'RATE_LIMITED'],
     [999, 'RATE_LIMITED'],
-  ])('HTTP %i stops the cycle as %s without retrying', async (status, expected) => {
+  ])('HTTP %i stops the cycle as %s (a rate limit after retrying the page)', async (status, expected) => {
     let requests = 0;
     const provider = linkedInWebSearchProvider(
       setup(async () => {
@@ -315,7 +315,23 @@ describe('LinkedIn web search provider', () => {
     );
     const result = await runSearchCycle(linkedinSearches.slice(0, 3), provider, cycle);
     expect(result.outcomes.map((o) => o.status)).toEqual([expected, 'PROVIDER_STOPPED', 'PROVIDER_STOPPED']);
-    expect(requests).toBe(1);
+    // LinkedIn drops requests at random with a 429 (or 999): the page is retried first.
+    const rateLimited = status === 429 || status === 999;
+    expect(requests).toBe(rateLimited ? 1 + limits.linkedinSearch.rateLimitRetries : 1);
+  });
+
+  it('a random 429 is retried and the search goes on', async () => {
+    let requests = 0;
+    const provider = linkedInWebSearchProvider(
+      setup(async () => {
+        requests += 1;
+        return requests === 1 ? html('', 429) : html(GUEST_SEARCH);
+      }),
+      { clock: () => NOW },
+    );
+    const jobs = await provider.search(search, signal());
+    expect(requests).toBe(2);
+    expect(jobs).toHaveLength(10);
   });
 
   it('reports a sign-in wall as AUTH and a security check as BLOCKED', async () => {
@@ -459,7 +475,8 @@ describe('job descriptions for new jobs (#4)', () => {
       return html('', 429);
     });
     const result = await enrichWithJobDetails(fetcher, jobs, signal());
-    expect(requests).toBe(1);
+    // The first job page is retried, then no further job pages are requested.
+    expect(requests).toBe(1 + limits.linkedinSearch.rateLimitRetries);
     expect(result.stoppedBy).toMatch(/RATE_LIMITED/);
     expect(result.jobs).toEqual(jobs);
   });

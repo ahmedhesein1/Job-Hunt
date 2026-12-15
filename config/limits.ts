@@ -181,6 +181,15 @@ export const limits = {
      * coming, at most 1 hour. The general 15-minute start left LinkedIn idle ~90% of the time.
      */
     rateLimitCooldownMs: { base: 4 * 60_000, max: 60 * 60_000 },
+    /**
+     * Retries of the same page after a 429, a random 4–7 s apart. Measured 2026-12-15 from
+     * Lambda in five regions: LinkedIn refuses about half of all guest requests at random
+     * (no Retry-After) and serves the next one, so 2 retries get ~88% of pages through
+     * where stopping at the first 429 got almost none. Only a page refused 3 times starts
+     * the host cooldown above.
+     */
+    rateLimitRetries: 2,
+    rateLimitRetryDelayMs: { min: 4_000, max: 7_000 },
   },
   linkedinSnapshot: {
     /** Telegram lets bots download files up to 20 MB; saved result pages are far smaller. */

@@ -32,6 +32,14 @@ export interface FetchRequest {
   signal?: AbortSignal | undefined;
   /** In-run retries for transient failures (default limits.http.maxTransientRetries). */
   maxRetries?: number | undefined;
+  /**
+   * Retries of the same request after an HTTP 429, for hosts that drop requests at random
+   * (default 0: a 429 ends the request and cools the host down). Intermediate 429s are not
+   * recorded on the host breaker; only a request that is still refused after every retry is.
+   */
+  rateLimitRetries?: number | undefined;
+  /** Random pause before each 429 retry; a server Retry-After within `max` is honoured instead. */
+  rateLimitRetryDelayMs?: { min: number; max: number } | undefined;
 }
 
 function throwIfCancelled(request: FetchRequest): void {
@@ -80,6 +88,7 @@ export class Fetcher {
     private readonly http: HttpClient = new HttpClient(),
     private readonly sleeper: (ms: number) => Promise<void> = sleep,
     private readonly clock: () => number = Date.now,
+    private readonly random: () => number = Math.random,
   ) {}
 
   /** The per-host gate this fetcher uses (shared with the browser transport). */
@@ -116,10 +125,14 @@ export class Fetcher {
     }
     const hostname = new URL(request.url).hostname;
     const maxRetries = request.maxRetries ?? limits.http.maxTransientRetries;
+    const rateLimitRetries = request.rateLimitRetries ?? 0;
+    let transientRetries = 0;
+    let rateLimitedRetries = 0;
     let lastOutcome: Outcome | undefined;
+    let retryDelayMs = 0;
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      if (attempt > 0) await this.sleeper(backoffDelayMs(attempt - 1, this.gate.minGapFor(hostname)));
+    for (let attempt = 0; ; attempt++) {
+      if (attempt > 0) await this.sleeper(retryDelayMs);
       throwIfCancelled(request);
       let lease;
       try {
@@ -196,12 +209,31 @@ export class Fetcher {
 
       // §5.5: retry transient failures first; only the final outcome of the request is
       // recorded on the host breaker ("then record failure and let the breaker decide").
-      const willRetry = isRetryableInRun(outcome) && attempt < maxRetries;
+      // A host that drops requests at random gets its 429s retried the same way.
+      const rateLimitDelay = outcome.type === 'RATE_LIMITED' ? this.rateLimitRetryDelay(request, outcome.retryAfterMs) : undefined;
+      let willRetry = false;
+      if (isRetryableInRun(outcome) && transientRetries < maxRetries) {
+        transientRetries += 1;
+        retryDelayMs = backoffDelayMs(transientRetries - 1, this.gate.minGapFor(hostname));
+        willRetry = true;
+      } else if (rateLimitDelay !== undefined && rateLimitedRetries < rateLimitRetries) {
+        rateLimitedRetries += 1;
+        retryDelayMs = rateLimitDelay;
+        willRetry = true;
+      }
       await this.gate.release(lease, willRetry ? undefined : outcome);
       lastOutcome = outcome;
       if (!willRetry) break;
-      logger.info('transient failure, will retry', { host: hostname, attempt, outcome: outcome.type });
+      logger.info('request failed, will retry', { host: hostname, attempt, outcome: outcome.type, delayMs: retryDelayMs });
     }
     throw new SourceHttpError(lastOutcome as Outcome, request.url);
+  }
+
+  /** Pause before retrying a 429, or undefined when the server asks for a longer wait. */
+  private rateLimitRetryDelay(request: FetchRequest, retryAfterMs: number | undefined): number | undefined {
+    const range = request.rateLimitRetryDelayMs;
+    if (!range || (request.rateLimitRetries ?? 0) === 0) return undefined;
+    if (retryAfterMs !== undefined) return retryAfterMs <= range.max ? Math.max(retryAfterMs, range.min) : undefined;
+    return Math.round(range.min + this.random() * (range.max - range.min));
   }
 }

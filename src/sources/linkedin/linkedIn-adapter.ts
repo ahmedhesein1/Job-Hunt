@@ -128,6 +128,9 @@ async function fetchCards(fetcher: Fetcher, search: LinkedInSearch, start: numbe
       signal,
       // The only retry layer for a search (the cycle does not retry it again).
       maxRetries: limits.linkedinSearch.scrapeTransientRetries,
+      // LinkedIn drops about half of all requests with a 429 at random: retry the page.
+      rateLimitRetries: limits.linkedinSearch.rateLimitRetries,
+      rateLimitRetryDelayMs: limits.linkedinSearch.rateLimitRetryDelayMs,
     },
     (res) => res.text(),
   );
@@ -286,6 +289,8 @@ export async function enrichWithJobDetails(
           headers: HEADERS,
           signal,
           maxRetries: 0,
+          rateLimitRetries: limits.linkedinSearch.rateLimitRetries,
+          rateLimitRetryDelayMs: limits.linkedinSearch.rateLimitRetryDelayMs,
         },
         (res) => res.text(),
       );
