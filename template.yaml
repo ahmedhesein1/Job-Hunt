@@ -283,6 +283,8 @@ Resources:
       BuildMethod: nodejs24.x
       BuildArchitecture: x86_64
     Properties:
+      # Stack-prefixed like the functions, so the CI deploy role's layer grant covers it.
+      LayerName: !Sub '${AWS::StackName}-browser'
       ContentUri: layers/browser
       CompatibleRuntimes: [nodejs24.x]
       CompatibleArchitectures: [x86_64]

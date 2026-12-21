@@ -98,6 +98,14 @@ Resources:
                 Action: [lambda:*]
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AppStackName}-*'
+              # Layers the app stack owns (template.yaml names them ${AppStackName}-*). Publish is
+              # granted on the layer, the rest on its versions.
+              - Sid: LambdaLayers
+                Effect: Allow
+                Action: [lambda:PublishLayerVersion, lambda:GetLayerVersion, lambda:DeleteLayerVersion, lambda:ListLayerVersions]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:layer:${AppStackName}-*'
+                  - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:layer:${AppStackName}-*:*'
               - Sid: LambdaEventSources
                 Effect: Allow
                 Action: [lambda:CreateEventSourceMapping, lambda:UpdateEventSourceMapping, lambda:DeleteEventSourceMapping, lambda:GetEventSourceMapping, lambda:ListEventSourceMappings, lambda:TagResource]
