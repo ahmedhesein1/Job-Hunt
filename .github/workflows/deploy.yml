@@ -61,12 +61,25 @@ jobs:
       # Through npm so SAM finds the pinned project esbuild in node_modules/.bin.
       - run: npm run build
       - name: sam deploy
-        run: >
-          npm run deploy -- --no-confirm-changeset --no-fail-on-empty-changeset
-          --s3-bucket "${{ vars.SAM_ARTIFACT_BUCKET }}"
-          --parameter-overrides
-          TelegramChatId="${{ vars.TELEGRAM_CHAT_ID }}"
-          AlarmEmail="${{ vars.ALARM_EMAIL }}"
-          UserAgentContact="${{ vars.USER_AGENT_CONTACT }}"
-          GmailEnabled="${{ vars.GMAIL_ENABLED || 'false' }}"
-          SenderReservedConcurrency="${{ vars.SENDER_RESERVED_CONCURRENCY || '1' }}"
+        env:
+          SAM_ARTIFACT_BUCKET: ${{ vars.SAM_ARTIFACT_BUCKET }}
+          TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
+          ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
+          USER_AGENT_CONTACT: ${{ vars.USER_AGENT_CONTACT }}
+          GMAIL_ENABLED: ${{ vars.GMAIL_ENABLED || 'false' }}
+          SENDER_RESERVED_CONCURRENCY: ${{ vars.SENDER_RESERVED_CONCURRENCY || '1' }}
+        # sam rejects an override with an empty value (Key=), so the optional contact is
+        # passed only when set; the template's default for it is ''.
+        run: |
+          overrides=(
+            "TelegramChatId=$TELEGRAM_CHAT_ID"
+            "AlarmEmail=$ALARM_EMAIL"
+            "GmailEnabled=$GMAIL_ENABLED"
+            "SenderReservedConcurrency=$SENDER_RESERVED_CONCURRENCY"
+          )
+          if [ -n "$USER_AGENT_CONTACT" ]; then
+            overrides+=("UserAgentContact=$USER_AGENT_CONTACT")
+          fi
+          npm run deploy -- --no-confirm-changeset --no-fail-on-empty-changeset \
+            --s3-bucket "$SAM_ARTIFACT_BUCKET" \
+            --parameter-overrides "${overrides[@]}"
