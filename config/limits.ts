@@ -219,6 +219,12 @@ export const limits = {
     /** Cards posted earlier than this are ignored. */
     maxAgeDays: 14,
   },
+  indeed: {
+    inboxTtlDays: 7,
+    maxRowsPerRun: 200,
+    maxCardsPerCapture: 100,
+    maxAgeDays: 14,
+  },
   search: {
     windowDays: 30,
     maxItemsScanned: 300,

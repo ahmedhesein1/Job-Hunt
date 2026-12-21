@@ -10,6 +10,7 @@ EventBridge Scheduler ─┬─ sync-source (Himalayas daily · Remote OK 2 h ·
                        ├─ sync-rendered-pages (headless Chromium for JavaScript-only career sites, every 3 h)
                        ├─ linkedin-orchestrator (every 3 min, the 6 scraped LinkedIn searches when due, Egypt first)
                        ├─ sync-gmail (LinkedIn alert emails, every 10 min — off until configured)
+                       ├─ process-indeed-inbox (every 10 min; Indeed cards your browser job left in the inbox)
                        ├─ reconcile-outbox (every 5 min) · digest (09:00, 18:00 Cairo) · maintenance (health/report/backup)
                        ▼
      HTTP policy: domain gate (1 request/host, spacing, breaker) · ETag/Last-Modified · redirect+SSRF guard · robots
@@ -83,8 +84,36 @@ npm run build                  # sam build (runs through npm so SAM finds the pr
 | LinkedIn saved pages | on, when you send one | `/linkedin` lists the saved searches in `config/linkedin-searches.ts` as buttons that open in **your** browser. Save the results page (Ctrl+S, after scrolling to the end of the list) and send the `.html` file to the bot: it is parsed (`src/sources/linkedin/search-page.ts`), scored and deduplicated like any source, and the bot replies with each job's score and reason. A sign-in or security-check page is reported and not imported |
 | **Not supported** | — | SmartRecruiters (robots.txt blocks bots on its API), Breezy (terms forbid scraping), Bayt (robots.txt + Cloudflare challenge), Forasna (terms silent; needs written permission) |
 | **LinkedIn alerts** | **off** | Needs Gmail OAuth (scope `gmail.readonly`) in SSM, plus saved examples of *your* alert emails as fixtures to validate the parser (§12). Then deploy with `GmailEnabled=true` |
+| Indeed Egypt | on, when your browser job delivers | Indeed answers requests from servers with a security check (HTTP 403), so the stack never contacts it. A job in **your** browser reads the searches in `config/indeed.ts` and writes the cards to the Indeed inbox; `process-indeed-inbox` drains it every 10 minutes. See [Indeed](#indeed) |
 
 When a source is paused for manual review (401, 403, CAPTCHA or a changed response shape), check the cause first, then send `/resume <source>`. Nothing ever retries around a block (§5.6).
+
+## Indeed
+
+```
+Claude in Chrome job (your browser, 10×/day) ── scripts/indeed-extract.js on each search page
+        └─ npm run indeed:push ──BatchWriteItem──▶ jobfinder  INDEED#INBOX / JOB#<id>  (TTL 7 days)
+EventBridge rate(10 min) ──▶ process-indeed-inbox ──Query──▶ Indeed filter ──▶ pipeline ──▶ Telegram
+```
+
+- **Why a browser job.** Indeed refuses server requests with a Cloudflare security check (verified 2026-12-21), and nothing here works around a block (§5.6). The searches are read in your own Chrome by a scheduled Claude in Chrome task at 08, 10, 11, 12, 13, 14, 15, 16, 17 and 19 Cairo time; it only reads the page Indeed already rendered (`window.mosaic` job cards) and requests nothing else. If Indeed shows its security check, the push script reports it (exit 2) and nothing is retried.
+- **What is stored.** Title, company, location, a one-line snippet, Indeed's index time, salary text and job types. Indeed's job key is not read, so a job is identified by company, title and index time, and its link is an Indeed search for its title and company.
+- **Filters.** `config/indeed.ts` `indeedFilter` first keeps titles naming a software engineer/developer or backend role in Egypt; then the search profile in `config/profiles.ts`, muted companies, dedupe and delivery rules apply as for every source. A snippet is not a description, so Node.js cannot be verified: matches go to the digest unless the title names Node, and jobs older than 72 hours are stored for `/top` without an alert. The first batch is stored silently with one "connected" message.
+- **Inbox.** One partition of the `jobfinder` table, not a table of its own: the CI deploy role manages `table/jobfinder` only, and a separate table would need the bootstrap stack redeployed. A row is deleted once processed, unless it was captured again meanwhile; a job that fails while being stored keeps its row for the next run.
+- **Credentials for the push.** On the machine that runs the browser job, use an IAM identity that can only write the inbox partition:
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Action": ["dynamodb:BatchWriteItem", "dynamodb:PutItem"],
+      "Resource": "arn:aws:dynamodb:<region>:<account-id>:table/jobfinder",
+      "Condition": { "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": ["INDEED#INBOX"] } }
+    }]
+  }
+  ```
+  Then `npm run indeed:push -- capture-1.json capture-2.json` with `AWS_REGION` set (or a profile).
+- **Health.** `/status` and the daily health check report Indeed as stale after 14 hours without a delivered batch, which is how a stopped browser job shows up.
 
 ## Cost and usage measurement
 
@@ -116,7 +145,7 @@ Not used, on purpose: `GetMetricData` ($0.01 per 1,000 metrics), Cost Explorer (
 
 **Budget:** the existing `job-hunt` budget ($1/month) is read, never created or changed (stack parameter `BudgetName`). The daily run sends a warning when the projection, actual or AWS forecast reaches 80 % (`costSettings.warnAtBudgetPct`). Budget email alerts are configured in the AWS Budgets console on that budget.
 
-**Dashboard:** `job-finder-usage` (stack output `UsageDashboardUrl`), 39 metrics, which keeps it within the free dashboard allowance.
+**Dashboard:** `job-finder-usage` (stack output `UsageDashboardUrl`), 41 metrics, which keeps it within the free dashboard allowance.
 
 **Measured so far** (2026-11-11, collector run read-only against the account): one partial day (2026-11-10, first deployment): 152 invocations, 198 RCU / 451 WCU consumed, 4,321 SQS empty receives; budget actual $0.00; Free plan, $140 credits until 2027-05-10. That is too little to project from: use `/cost` after a few full days.
 
@@ -124,7 +153,7 @@ Not used, on purpose: `GetMetricData` ($0.01 per 1,000 metrics), Cost Explorer (
 
 | Service | Modelled use | Free allowance |
 |---|---|---|
-| Lambda requests | ~90k (boards 43k, LinkedIn orchestrator 14.4k, Gmail 14.4k if on, reconciler 8.6k, sources ~3k, sends/webhook ~2k) | 1M |
+| Lambda requests | ~95k (boards 43k, LinkedIn orchestrator 14.4k, Gmail 14.4k if on, reconciler 8.6k, Indeed inbox 4.3k, sources ~3k, sends/webhook ~2k) | 1M |
 | Lambda compute | ~260–310k GB-s; headless browser and board ticks dominate. **The line that can exceed the free allowance** (each extra 10k GB-s ≈ $0.13) | 400k GB-s |
 | DynamoDB | 15 RCU / 15 WCU provisioned, auto scaling off | 25 / 25, 25 GB |
 | SQS | ~650k requests, mostly the Lambda poller's empty receives on the FIFO queue | 1M |
@@ -138,7 +167,7 @@ Modelled scenarios (before credits, +20 %): low **$0.00**, expected **$0.00**, h
 
 **LinkedIn schedule cost:** no AWS resources or paid APIs beyond the existing schedule and orchestrator. At 14,400 monthly Lambda invocations, request charges are below the 1M-request monthly free tier; compute depends on duration and total account usage. A conservative upper bound at 512 MB and the full 60-second timeout every invocation is 432,000 GB-s, about $0.53 above a remaining 400,000 GB-s free allowance (at $0.0000166667/GB-s). A cycle sends at most 5 requests and usually ends within ~15 s, well under that bound. Scheduler and DynamoDB usage may add cost depending on the account's remaining free tiers and existing capacity, so the $1 account budget cannot be guaranteed from repository data alone. No budget was changed.
 
-**New data items:** `USAGE#<day>/APP` (counters, ADD), `COST/DAY#<day>` (one collected day), `COST/LATEST` (billing snapshot); `SOURCE#linkedin-search/RUN#…` holds per-search outcomes. All are read by key or by a single-partition range query; no scans.
+**New data items:** `USAGE#<day>/APP` (counters, ADD), `COST/DAY#<day>` (one collected day), `COST/LATEST` (billing snapshot); `SOURCE#linkedin-search/RUN#…` holds per-search outcomes; `INDEED#INBOX/JOB#<id>` holds Indeed cards until processed (7-day TTL). All are read by key or by a single-partition range query; no scans.
 
 **New IAM (maintenance, read-only):** `cloudwatch:GetMetricStatistics|DescribeAlarms|ListDashboards`, `logs:DescribeLogGroups` (these support no resource scoping); `dynamodb:DescribeTable` on the table; `lambda:GetFunctionConfiguration` on `job-finder-*`; `budgets:ViewBudget` on `budget/job-hunt`; `freetier:GetAccountPlanState`. The webhook gets `lambda:InvokeFunction` on the maintenance function only.
 

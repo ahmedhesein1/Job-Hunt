@@ -19,13 +19,16 @@ export type Entity =
   | 'SETTINGS'
   | 'LOCK'
   | 'TELEGRAM_RATE'
-  | 'TELEGRAM_UPDATE';
+  | 'TELEGRAM_UPDATE'
+  | 'INDEED_INBOX';
 
 // A type alias (not an interface) so keys are assignable to SDK `Record<string, …>` types.
 export type Key = {
   PK: string;
   SK: string;
 };
+
+export const INDEED_INBOX_PK = 'INDEED#INBOX';
 
 export const keys = {
   job: (jobId: string): Key => ({ PK: `JOB#${jobId}`, SK: 'META' }),
@@ -50,6 +53,7 @@ export const keys = {
   appUsage: (day: string): Key => ({ PK: `USAGE#${day}`, SK: 'APP' }),
   /** Collected daily AWS usage + cost summary; one partition, queried by day range. */
   costDay: (day: string): Key => ({ PK: 'COST', SK: `DAY#${day}` }),
+  indeedInbox: (sourceJobId: string): Key => ({ PK: INDEED_INBOX_PK, SK: `JOB#${sourceJobId}` }),
 };
 
 /** GSI1: user status lists ordered by discovery time (§7.1). */

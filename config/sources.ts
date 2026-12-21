@@ -18,7 +18,8 @@ export type SourceId =
   | "linkedin-search"
   | "company-boards"
   | "career-pages"
-  | "career-pages-js";
+  | "career-pages-js"
+  | "indeed";
 
 export type AccessMethod =
   | "json-api"
@@ -28,6 +29,7 @@ export type AccessMethod =
   | "algolia-api"
   | "html-jsonld"
   | "manual-snapshot"
+  | "browser-capture"
   | "web-scrape";
 
 /**
@@ -464,6 +466,23 @@ export const sources: Record<SourceId, SourcePolicy> = {
     allowsBoardDiscovery: true,
     staleAfterMinutes: 60,
     phase: 2,
+  },
+  indeed: {
+    id: "indeed",
+    name: "Indeed Egypt",
+    method: "browser-capture",
+    enabled: true,
+    minIntervalMinutes: 0,
+    allowedHosts: ["eg.indeed.com"],
+    respectRobots: false,
+    attribution: "Link to Indeed (a search for the job's title and company).",
+    storedFields:
+      "title, company, location, snippet, post time, salary text, job types",
+    canonicalUrl: "https://eg.indeed.com/jobs?q=<title> <company>&l=<location>",
+    termsUrl: "https://www.indeed.com/legal",
+    allowsBoardDiscovery: false,
+    staleAfterMinutes: 14 * HOUR,
+    phase: 3,
   },
 };
 

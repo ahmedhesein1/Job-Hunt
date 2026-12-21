@@ -3,6 +3,7 @@ import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { addBoard, completeBoardCheck, leaseBoard, queryDueBoards, resumeBoard, type BoardItem } from '../../../src/data/boards';
 import { setDdbClient } from '../../../src/data/client';
 import { DynamoDomainGateStore, resetDomainGate } from '../../../src/data/domains';
+import { deleteIndeedInboxRow, listIndeedInbox } from '../../../src/data/indeed-inbox';
 import { attachDuplicate, digestSentUpdate, queryByStatus, queryDigest, setJobNotified, transitionStatus } from '../../../src/data/jobs';
 import { markFailed, markQueued, markSent, pendingSummary, putSharedCopies, putTextNotification, queryPending, recordAttempt, sharedNotificationId } from '../../../src/data/outbox';
 import { instantCapUpdate, setCompanyMuted, setPaused, setShareChat, defaultSettings } from '../../../src/data/settings';
@@ -109,6 +110,9 @@ beforeAll(async () => {
   await gates.release('h', 'o', { nextAllowedAt: NOW, breaker });
   await gates.release('h', 'o', { nextAllowedAt: NOW, breaker: paused });
   await resetDomainGate('h');
+
+  await listIndeedInbox(10);
+  await deleteIndeedInboxRow({ sk: 'JOB#x', capturedAt: NOW });
 
   await claimUpdate(1, NOW);
   await reserveSendSlot('c', NOW);
