@@ -58,7 +58,7 @@ npm run build                  # sam build (runs through npm so SAM finds the pr
 3. **Bootstrap stack** (artifact bucket and CI role), once per account and region:
    ```bash
    aws cloudformation deploy --template-file scripts/bootstrap.yaml --stack-name job-finder-bootstrap \
-     --capabilities CAPABILITY_NAMED_IAM --parameter-overrides GitHubRepository=ahmedhesein1/Job-Hunt
+     --capabilities CAPABILITY_NAMED_IAM --parameter-overrides GitHubRepositorySubject=ahmedhesein1@128300030/Job-Hunt@1451717924
    ```
 4. **Secrets** (SSM Standard SecureString; prompts without echo): `scripts/put-secrets.sh --region <region>`. Add `--gmail` later for LinkedIn alerts.
 5. **Deploy:** `npm run build && sam deploy --guided --s3-bucket <ArtifactBucketName>`. Use one region. Set `TelegramChatId`, `AlarmEmail` and, optionally, `UserAgentContact` (e.g. `mailto:you@example.com`, §5.2). Confirm the SNS subscription email.

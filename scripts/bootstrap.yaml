@@ -6,12 +6,19 @@ Description: >
 
     aws cloudformation deploy --template-file scripts/bootstrap.yaml \
       --stack-name job-finder-bootstrap --capabilities CAPABILITY_NAMED_IAM \
-      --parameter-overrides GitHubRepository=ahmedhesein1/Job-Hunt
+      --parameter-overrides GitHubRepositorySubject=ahmedhesein1@128300030/Job-Hunt@1451717924
 
 Parameters:
-  GitHubRepository:
+  # The repository part of the `sub` claim GitHub puts in its OIDC tokens. This repository
+  # uses immutable subjects (owner and repository IDs, not only names), so a rename, or a
+  # new repository that reuses the name, cannot assume the deploy role. Read it with
+  #   gh api repos/<owner>/<repo>/actions/oidc/customization/sub --jq .sub_claim_prefix
+  # and drop the leading "repo:".
+  GitHubRepositorySubject:
     Type: String
-    Description: owner/repo allowed to assume the deploy role.
+    AllowedPattern: '^[A-Za-z0-9-]+@[0-9]+/[A-Za-z0-9._-]+@[0-9]+$'
+    ConstraintDescription: must be owner@ownerId/repo@repoId (the sub_claim_prefix without "repo:").
+    Description: Immutable repository subject (owner@ownerId/repo@repoId) allowed to assume the deploy role.
   AppStackName:
     Type: String
     Default: job-finder
@@ -66,7 +73,7 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubRepository}:environment:production'
+                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubRepositorySubject}:environment:production'
       Policies:
         - PolicyName: sam-deploy
           PolicyDocument:
